@@ -1,0 +1,25 @@
+{
+  "name": "google-flow-mcp",
+  "version": "0.1.0",
+  "description": "Local MCP server for automating Google Flow via a visible Chrome CDP session",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "dev": "tsc --watch",
+    "start": "node dist/index.js",
+    "launch-chrome": "node dist/scripts/launch-chrome.js",
+    "inspect": "node dist/scripts/inspect-dom.js",
+    "watch-job": "node dist/scripts/watch-job.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "playwright-core": "^1.52.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

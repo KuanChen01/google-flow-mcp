@@ -1,0 +1,17 @@
+node_modules/
+dist/
+*.log
+
+# Local configuration and machine-specific launcher
+.env
+.env.*
+!.env.example
+/launch-flow-chrome.cmd
+
+# Browser and job state if FLOW_DATA_DIR points inside this checkout
+.chrome-profile/
+chrome-profile/
+downloads/
+debug/
+jobs/
+flow-cdp-*.lock
