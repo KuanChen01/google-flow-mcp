@@ -7,11 +7,13 @@ import {
   FlowClient,
   type DownloadQuality,
   type FlowJobSnapshot,
+  type WatchJobOptions,
+  type WatchJobResult,
 } from "../flow-client.js";
 
 interface CliArgs {
-  job?: string;
-  jobId?: string;
+  jobs: string[];
+  jobIds: string[];
   projectId?: string;
   type?: "image" | "video";
   count?: number;
@@ -21,6 +23,8 @@ interface CliArgs {
   outputDir?: string;
   quality?: DownloadQuality;
   dedupe?: boolean;
+  downloadRetries?: number;
+  downloadTimeoutSeconds?: number;
   quiet: boolean;
   help: boolean;
 }
@@ -39,33 +43,34 @@ const VALID_QUALITIES = new Set<DownloadQuality>([
 function printUsage(): void {
   const usage = `Usage: node dist/scripts/watch-job.js [options]
 
-Watch a Google Flow generation job without holding the shared browser lock,
-optionally auto-download new outputs via CDP as soon as they finish, print a
-JSON summary to stdout, and exit immediately (triggering reactive wakeup when
-run as a background task).
+Watch one or more Google Flow generation jobs without holding the shared browser lock,
+optionally auto-download new outputs as soon as each job finishes, print a JSON summary
+to stdout, and exit immediately (triggering reactive wakeup when run as a background task).
 
 Options:
-  --job <path>          Path to job snapshot JSON returned by flow_generate_image / flow_generate_video
-  --job-id <id>         Job ID inside FLOW_JOBS_DIR (alternative to --job)
-  --project-id <uuid>   Standalone mode: watch an active project without a job file
-  --type <image|video>  Override expected asset type (default: job value or image)
-  --count <n>           Override expected output count (default: job value or 1)
-  --timeout <seconds>   Max wait seconds (default: job value or 360 for image / 600 for video)
-  --interval <seconds>  Poll interval in seconds (default: 3)
-  --download            Enable auto-download when generation finishes
-  --no-download         Disable auto-download even if enabled in job file
-  --output-dir <dir>    Directory to save downloaded files (implies --download)
-  --quality <q>         Download quality: original|1k|2k|4k|8k|720p|1080p|gif
-  --dedupe              Skip assets already downloaded to the same outputDir/quality (default: on)
-  --no-dedupe           Force re-downloading even if already recorded in the project ledger
-  --quiet               Suppress progress lines on stderr
-  -h, --help            Show this help message
+  --job <path>               Path to job snapshot JSON (repeatable to watch multiple concurrent jobs)
+  --job-id <id>              Job ID inside FLOW_JOBS_DIR (repeatable, alternative to --job)
+  --project-id <uuid>        Standalone mode: watch an active project without a job file
+  --type <image|video>       Override expected asset type (default: job value or image)
+  --count <n>                Override expected output count (default: job value or 1)
+  --timeout <seconds>        Max wait seconds (default: job value or 360 for image / 600 for video)
+  --interval <seconds>       Poll interval in seconds (default: 3)
+  --download                 Enable auto-download when generation finishes
+  --no-download              Disable auto-download even if enabled in job file
+  --output-dir <dir>         Directory to save downloaded files (implies --download)
+  --quality <q>              Download quality: original|1k|2k|4k|8k|720p|1080p|gif
+  --dedupe                   Skip assets already downloaded to the same outputDir/quality (default: on)
+  --no-dedupe                Force re-downloading even if already recorded in the project ledger
+  --download-retries <n>     Max automatic retries per failed/timed-out download (default: 2)
+  --download-timeout <sec>   Per-attempt download wait timeout in seconds (default: 60 / 180 for upscale)
+  --quiet                    Suppress progress lines on stderr
+  -h, --help                 Show this help message
 `;
   process.stdout.write(usage);
 }
 
 function parseArgs(argv: string[]): CliArgs {
-  const args: CliArgs = { quiet: false, help: false };
+  const args: CliArgs = { jobs: [], jobIds: [], quiet: false, help: false };
   const takeValue = (flag: string, idx: number): string => {
     const val = argv[idx + 1];
     if (val === undefined || val.startsWith("--")) {
@@ -97,11 +102,11 @@ function parseArgs(argv: string[]): CliArgs {
         args.dedupe = false;
         break;
       case "--job":
-        args.job = takeValue(token, i);
+        args.jobs.push(takeValue(token, i));
         i += 1;
         break;
       case "--job-id":
-        args.jobId = takeValue(token, i);
+        args.jobIds.push(takeValue(token, i));
         i += 1;
         break;
       case "--project-id":
@@ -155,6 +160,24 @@ function parseArgs(argv: string[]): CliArgs {
           throw new Error(`Invalid --quality "${val}".`);
         }
         args.quality = val;
+        i += 1;
+        break;
+      }
+      case "--download-retries": {
+        const val = Number.parseInt(takeValue(token, i), 10);
+        if (!Number.isInteger(val) || val < 0 || val > 5) {
+          throw new Error(`Invalid --download-retries "${argv[i + 1]}". Must be an integer 0..5.`);
+        }
+        args.downloadRetries = val;
+        i += 1;
+        break;
+      }
+      case "--download-timeout": {
+        const val = Number.parseInt(takeValue(token, i), 10);
+        if (!Number.isInteger(val) || val < 5) {
+          throw new Error(`Invalid --download-timeout "${argv[i + 1]}". Must be an integer >= 5 seconds.`);
+        }
+        args.downloadTimeoutSeconds = val;
         i += 1;
         break;
       }
@@ -216,6 +239,52 @@ function persistJobSnapshot(jobFile: string | undefined, snapshot: FlowJobSnapsh
   }
 }
 
+function applyResultToSnapshot(snapshot: FlowJobSnapshot, result: WatchJobResult): void {
+  snapshot.status = result.timedOut ? "timeout" : result.completed ? "completed" : "error";
+  snapshot.completedAt = new Date().toISOString();
+  snapshot.elapsedSeconds = result.elapsedSeconds;
+  snapshot.attributionMode = result.attributionMode;
+  snapshot.timings = result.timings;
+  snapshot.newAssets = result.newAssets;
+  snapshot.downloads = result.downloads;
+  snapshot.skippedDuplicates = result.skippedDuplicates;
+  snapshot.downloadErrors = result.downloadErrors.length > 0 ? result.downloadErrors : undefined;
+  snapshot.warning = result.warning;
+}
+
+function formatMs(ms?: number): string {
+  if (ms === undefined || !Number.isFinite(ms)) return "-";
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function logJobSummaryToStderr(result: WatchJobResult, quiet: boolean): void {
+  if (quiet) return;
+  const label = result.jobId ? `${result.jobId} ` : "";
+  const mode = result.attributionMode ? `mode=${result.attributionMode}, ` : "";
+  const settle = result.timings?.settleMs !== undefined ? `settle=${formatMs(result.timings.settleMs)}, ` : "";
+  const dlSummary =
+    result.downloads.length > 0
+      ? result.downloads
+          .map((d) => {
+            const t = d.timings;
+            const timingDetail = t
+              ? ` [open=${formatMs(t.openMenuMs)}, trig=${formatMs(t.triggerMenuMs)}, wait=${formatMs(t.waitDownloadEventMs)}, save=${formatMs(t.saveFileMs)}, tries=${t.attempts ?? 1}]`
+              : "";
+            return `${d.filename}${timingDetail}`;
+          })
+          .join("; ")
+      : `${result.newAssets.length} asset(s), 0 downloaded`;
+  const errNote = result.downloadErrors.length > 0 ? `, errors=${result.downloadErrors.length}` : "";
+  process.stderr.write(
+    `[watch-job] ${label}done (${mode}${settle}elapsed=${result.elapsedSeconds}s${errNote}): ${dlSummary}\n`,
+  );
+}
+
+interface LoadedJobEntry {
+  jobFile?: string;
+  job?: FlowJobSnapshot;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -224,38 +293,35 @@ async function main() {
   }
 
   const baseConfig = loadConfig();
-  let jobFile: string | undefined = args.job ? path.resolve(args.job) : undefined;
-  if (!jobFile && args.jobId) {
-    jobFile = path.join(baseConfig.jobsDir, `${args.jobId.replace(/\.json$/i, "")}.json`);
-  }
+  const jobFiles: string[] = [
+    ...args.jobs.map((p) => path.resolve(p)),
+    ...args.jobIds.map((id) => path.join(baseConfig.jobsDir, `${id.replace(/\.json$/i, "")}.json`)),
+  ];
 
-  let job: FlowJobSnapshot | undefined;
-  if (jobFile) {
-    if (!fs.existsSync(jobFile)) {
-      throw new Error(`Job snapshot file not found: ${jobFile}`);
+  const loadedEntries: LoadedJobEntry[] = [];
+  if (jobFiles.length > 0) {
+    for (const jf of jobFiles) {
+      if (!fs.existsSync(jf)) {
+        throw new Error(`Job snapshot file not found: ${jf}`);
+      }
+      const parsed = JSON.parse(fs.readFileSync(jf, "utf8")) as FlowJobSnapshot;
+      loadedEntries.push({ jobFile: jf, job: parsed });
     }
-    job = JSON.parse(fs.readFileSync(jobFile, "utf8")) as FlowJobSnapshot;
-  }
-
-  const projectId = args.projectId || job?.projectId;
-  if (!projectId) {
+  } else if (args.projectId) {
+    loadedEntries.push({});
+  } else {
     throw new Error("Provide --job <path>, --job-id <id>, or --project-id <uuid>. Pass --help for usage.");
   }
 
-  const expectedType = args.type || job?.expectedType || "image";
-  const expectedCount = args.count ?? job?.expectedCount ?? 1;
-  const timeoutSeconds = args.timeoutSeconds ?? job?.timeoutSeconds ?? (expectedType === "video" ? 600 : 360);
+  const isMultiJob = loadedEntries.length > 1;
   const pollIntervalSeconds = args.intervalSeconds ?? 3;
-  const outputDir = args.outputDir ?? job?.outputDir;
-  const autoDownload = args.download ?? Boolean(job?.autoDownload || outputDir);
-  const downloadQuality: DownloadQuality = args.quality ?? job?.downloadQuality ?? "original";
-
-  const config = mergeConfigWithJob(baseConfig, job);
+  const firstJob = loadedEntries[0].job;
+  const config = mergeConfigWithJob(baseConfig, firstJob);
   const browserManager = new FlowBrowserManager(config, { enableIdleTimer: false });
   const flow = new FlowClient(browserManager);
   const releaseWatcherLease = browserManager.acquireWatcherLease({
-    jobId: job?.jobId,
-    projectId,
+    jobId: isMultiJob ? `batch-${loadedEntries.length}` : firstJob?.jobId,
+    projectId: args.projectId || firstJob?.projectId,
   });
 
   const cleanupBrowserOnExit = async (): Promise<void> => {
@@ -284,82 +350,131 @@ async function main() {
     await browserManager.close().catch(() => {});
   };
 
-  let lastLogSig = "";
-  let lastLogTime = 0;
+  const lastLogByJob = new Map<string, { sig: string; time: number }>();
 
   try {
-    // If invoked standalone without a job snapshot, capture all currently completed tiles as the baseline
-    let baseline = job?.baseline;
-    if (!baseline) {
-      const listed = await flow.listAssets({ projectId });
-      const completedBefore = listed.assets.filter((a) => !a.isGenerating);
-      baseline = buildAssetBaseline(completedBefore, expectedType);
+    const watchOptionsList: WatchJobOptions[] = [];
+
+    for (const entry of loadedEntries) {
+      const job = entry.job;
+      const projectId = args.projectId || job?.projectId;
+      if (!projectId) {
+        throw new Error(`Missing projectId in job file: ${entry.jobFile || "(standalone)"}`);
+      }
+
+      const expectedType = args.type || job?.expectedType || "image";
+      const expectedCount = args.count ?? job?.expectedCount ?? 1;
+      const timeoutSeconds = args.timeoutSeconds ?? job?.timeoutSeconds ?? (expectedType === "video" ? 600 : 360);
+      const outputDir = args.outputDir ?? job?.outputDir;
+      const autoDownload = args.download ?? Boolean(job?.autoDownload || outputDir);
+      const downloadQuality: DownloadQuality = args.quality ?? job?.downloadQuality ?? "original";
+
+      let baseline = job?.baseline;
+      if (!baseline) {
+        const listed = await flow.listAssets({ projectId });
+        const completedBefore = listed.assets.filter((a) => !a.isGenerating);
+        baseline = buildAssetBaseline(completedBefore, expectedType);
+      }
+
+      const logKey = job?.jobId || projectId;
+      watchOptionsList.push({
+        jobId: job?.jobId,
+        projectId,
+        projectUrl: job?.projectUrl,
+        expectedType,
+        expectedCount,
+        baseline,
+        waveId: job?.waveId,
+        slotOffset: job?.slotOffset,
+        waveBaseline: job?.waveBaseline,
+        trackedMediaIds: job?.trackedMediaIds,
+        timeoutSeconds,
+        pollIntervalSeconds,
+        autoDownload,
+        outputDir,
+        downloadQuality,
+        dedupeDownloads: args.dedupe ?? true,
+        downloadRetries: args.downloadRetries,
+        downloadTimeoutSeconds: args.downloadTimeoutSeconds,
+        onProgress: (info) => {
+          if (args.quiet) return;
+          const sig = `${info.status}:${info.readyCount}/${info.expectedCount}:gen=${info.generatingCount}`;
+          const now = Date.now();
+          const prev = lastLogByJob.get(logKey);
+          if (!prev || prev.sig !== sig || now - prev.time >= 30_000) {
+            lastLogByJob.set(logKey, { sig, time: now });
+            const prefix = isMultiJob && info.jobId ? `[${info.jobId}] ` : "";
+            process.stderr.write(
+              `[watch-job] ${prefix}${info.elapsedSeconds}s (poll #${info.poll}): status=${info.status}, ready=${info.readyCount}/${info.expectedCount}, generating=${info.generatingCount}\n`,
+            );
+          }
+        },
+      });
     }
 
-    const result = await flow.watchGenerationJob({
-      projectId,
-      projectUrl: job?.projectUrl,
-      expectedType,
-      expectedCount,
-      baseline,
-      timeoutSeconds,
+    const results = await flow.watchGenerationJobs(watchOptionsList, {
       pollIntervalSeconds,
-      autoDownload,
-      outputDir,
-      downloadQuality,
-      dedupeDownloads: args.dedupe ?? true,
-      onProgress: (info) => {
-        if (args.quiet) return;
-        const sig = `${info.status}:${info.readyCount}/${info.expectedCount}:gen=${info.generatingCount}`;
-        const now = Date.now();
-        if (sig !== lastLogSig || now - lastLogTime >= 30_000) {
-          lastLogSig = sig;
-          lastLogTime = now;
-          process.stderr.write(
-            `[watch-job] ${info.elapsedSeconds}s (poll #${info.poll}): status=${info.status}, ready=${info.readyCount}/${info.expectedCount}, generating=${info.generatingCount}\n`,
-          );
+      onJobDone: (result, idx) => {
+        const entry = loadedEntries[idx];
+        if (entry?.job) {
+          applyResultToSnapshot(entry.job, result);
+          persistJobSnapshot(entry.jobFile, entry.job);
         }
+        logJobSummaryToStderr(result, args.quiet);
       },
     });
 
-    const finalPayload = {
-      jobId: job?.jobId,
-      jobFile,
-      ...result,
-      downloadErrors: result.downloadErrors.length > 0 ? result.downloadErrors : undefined,
-    };
+    await cleanupBrowserOnExit();
 
-    if (job) {
-      job.status = result.timedOut ? "timeout" : result.completed ? "completed" : "error";
-      job.completedAt = new Date().toISOString();
-      job.elapsedSeconds = result.elapsedSeconds;
-      job.newAssets = result.newAssets;
-      job.downloads = result.downloads;
-      job.skippedDuplicates = result.skippedDuplicates;
-      job.downloadErrors = result.downloadErrors.length > 0 ? result.downloadErrors : undefined;
-      job.warning = result.warning;
-      persistJobSnapshot(jobFile, job);
+    if (!isMultiJob) {
+      const result = results[0];
+      const entry = loadedEntries[0];
+      const finalPayload = {
+        jobId: entry.job?.jobId,
+        jobFile: entry.jobFile,
+        ...result,
+        downloadErrors: result.downloadErrors.length > 0 ? result.downloadErrors : undefined,
+      };
+      const ok = result.completed && !result.timedOut && result.downloadErrors.length === 0;
+      exitWithJson(finalPayload, ok ? 0 : 1);
     }
 
-    const ok = result.completed && !result.timedOut && result.downloadErrors.length === 0;
-    await cleanupBrowserOnExit();
-    exitWithJson(finalPayload, ok ? 0 : 1);
+    const jobPayloads = results.map((result, idx) => ({
+      jobId: loadedEntries[idx].job?.jobId ?? result.jobId,
+      jobFile: loadedEntries[idx].jobFile,
+      ...result,
+      downloadErrors: result.downloadErrors.length > 0 ? result.downloadErrors : undefined,
+    }));
+    const completedJobs = results.filter((r) => r.completed && !r.timedOut && r.downloadErrors.length === 0).length;
+    const timedOutJobs = results.filter((r) => r.timedOut).length;
+    const failedJobs = results.length - completedJobs;
+    const multiPayload = {
+      completed: failedJobs === 0,
+      timedOut: timedOutJobs > 0,
+      totalJobs: results.length,
+      completedJobs,
+      failedJobs,
+      jobs: jobPayloads,
+    };
+    exitWithJson(multiPayload, failedJobs === 0 ? 0 : 1);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (job) {
-      job.status = "error";
-      job.completedAt = new Date().toISOString();
-      job.error = message;
-      persistJobSnapshot(jobFile, job);
+    for (const entry of loadedEntries) {
+      if (entry.job && entry.job.status === "pending") {
+        entry.job.status = "error";
+        entry.job.completedAt = new Date().toISOString();
+        entry.job.error = message;
+        persistJobSnapshot(entry.jobFile, entry.job);
+      }
     }
     await cleanupBrowserOnExit();
     exitWithJson(
       {
-        jobId: job?.jobId,
-        jobFile,
+        jobId: isMultiJob ? undefined : loadedEntries[0]?.job?.jobId,
+        jobFile: isMultiJob ? undefined : loadedEntries[0]?.jobFile,
         completed: false,
         timedOut: false,
-        projectId,
+        projectId: args.projectId || firstJob?.projectId,
         error: message,
       },
       1,

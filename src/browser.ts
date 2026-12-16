@@ -20,7 +20,10 @@ import {
   type EgoSpaceInfo,
 } from "./ego/bridge.js";
 import { EgoPage } from "./ego/locator.js";
+import { resolveUniqueFilePath, sanitizeDownloadFilename } from "./filename.js";
 import type { FlowPage } from "./page-types.js";
+
+export { sanitizeDownloadFilename };
 
 export type FlowGateState =
   | "ready"
@@ -40,12 +43,22 @@ export interface PageHealth {
   handedOff?: boolean;
 }
 
+export interface DownloadTimings {
+  openMenuMs?: number;
+  triggerMenuMs?: number;
+  waitDownloadEventMs?: number;
+  saveFileMs?: number;
+  totalMs?: number;
+  attempts?: number;
+}
+
 export interface CdpDownloadResult {
   filePath: string;
   filename: string;
   bytes: number;
   suggestedFilename: string;
   url: string;
+  timings?: DownloadTimings;
 }
 
 export interface EgoRuntimeDetails {
@@ -178,10 +191,6 @@ export function isGoogleAuthUrl(url: string): boolean {
   }
 }
 
-function sanitizeFilename(name: string): string {
-  return name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim() || `flow-asset-${Date.now()}`;
-}
-
 function moveFileSafe(src: string, dest: string): void {
   ensureDir(path.dirname(dest));
   try {
@@ -195,18 +204,6 @@ function moveFileSafe(src: string, dest: string): void {
       throw err;
     }
   }
-}
-
-function resolveUniqueFilePath(dir: string, filename: string): string {
-  const safe = sanitizeFilename(filename);
-  const parsed = path.parse(safe);
-  let candidate = path.join(dir, safe);
-  let counter = 1;
-  while (fs.existsSync(candidate)) {
-    candidate = path.join(dir, `${parsed.name}_${counter}${parsed.ext}`);
-    counter += 1;
-  }
-  return candidate;
 }
 
 const UUID_EXACT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1515,6 +1512,7 @@ export class FlowBrowserManager {
       }
     }
 
+    const triggerStartedAt = Date.now();
     try {
       await triggerDownload();
     } catch (err) {
@@ -1526,9 +1524,10 @@ export class FlowBrowserManager {
       }
       throw err;
     }
+    const triggerMenuMs = Date.now() - triggerStartedAt;
 
     try {
-      return await bridge.call<CdpDownloadResult>(
+      const res = await bridge.call<CdpDownloadResult>(
         "download.complete",
         {
           id: armed.id,
@@ -1537,6 +1536,13 @@ export class FlowBrowserManager {
         },
         { autoLaunch: false, timeoutMs: timeoutMs + 15_000 },
       );
+      return {
+        ...res,
+        timings: {
+          ...res.timings,
+          triggerMenuMs,
+        },
+      };
     } catch (err) {
       const cancelRes = await bridge
         .call<{ ok: boolean; stillPending?: boolean }>("download.cancel", { id: armed.id }, { autoLaunch: false })
@@ -1618,9 +1624,15 @@ export class FlowBrowserManager {
       waitCompleted.catch(() => {});
 
       let done: Awaited<typeof waitCompleted>;
+      let triggerMenuMs = 0;
+      let waitDownloadEventMs = 0;
       try {
+        const triggerStartedAt = Date.now();
         await triggerDownload();
+        triggerMenuMs = Date.now() - triggerStartedAt;
+        const waitStartedAt = Date.now();
         done = await waitCompleted;
+        waitDownloadEventMs = Date.now() - waitStartedAt;
       } finally {
         if (timer) clearTimeout(timer);
       }
@@ -1629,11 +1641,13 @@ export class FlowBrowserManager {
         throw new Error(`Browser reported download complete, but file not found at ${done.filePath}`);
       }
 
+      const saveStartedAt = Date.now();
       const finalPath = options.outputPath
         ? path.resolve(options.outputPath)
         : resolveUniqueFilePath(targetDir, done.suggestedFilename || `flow-download-${Date.now()}`);
 
       moveFileSafe(done.filePath, finalPath);
+      const saveFileMs = Date.now() - saveStartedAt;
       const stat = fs.statSync(finalPath);
 
       return {
@@ -1642,6 +1656,11 @@ export class FlowBrowserManager {
         bytes: stat.size,
         suggestedFilename: done.suggestedFilename,
         url: done.url,
+        timings: {
+          triggerMenuMs,
+          waitDownloadEventMs,
+          saveFileMs,
+        },
       };
     } finally {
       await browserCdp.detach().catch(() => {});

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { resolveUniqueFilePath } from "../filename.js";
 
 interface EgoProfileInfo {
   id: string;
@@ -147,20 +148,10 @@ function isUnusableInternalUrl(url?: string): boolean {
   return url.startsWith("devtools://") || url.startsWith("chrome-extension://");
 }
 
-function sanitizeFilename(name: string): string {
-  return name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim() || `flow-asset-${Date.now()}`;
-}
-
-function resolveUniqueFilePath(dir: string, filename: string): string {
-  const safe = sanitizeFilename(filename);
-  const parsed = path.parse(safe);
-  let candidate = path.join(dir, safe);
-  let counter = 1;
-  while (fs.existsSync(candidate)) {
-    candidate = path.join(dir, `${parsed.name}_${counter}${parsed.ext}`);
-    counter += 1;
-  }
-  return candidate;
+interface PendingBatchEntry {
+  addedAt: number;
+  finished: boolean;
+  attempts: number;
 }
 
 interface PendingFileChooserEntry {
@@ -187,7 +178,7 @@ let activeSpace: EgoTaskSpaceHandle | null = null;
 let activeSpaceMeta: SpaceMeta | null = null;
 const cachedPagesByLabel = new Map<string, EgoPageHandle>();
 const networkEnabledTargets = new Set<string>();
-const pendingBatchByLabel = new Map<string, Set<string>>();
+const pendingBatchByLabel = new Map<string, Map<string, PendingBatchEntry>>();
 const pendingFileChoosers = new Map<string, PendingFileChooserEntry>();
 const activeFileChooserByLabel = new Map<string, PendingFileChooserEntry>();
 const pendingDownloads = new Map<string, PendingDownloadEntry>();
@@ -593,22 +584,25 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
       const events = await page.events().catch(() => []);
       let pending = pendingBatchByLabel.get(label);
       if (!pending) {
-        pending = new Set<string>();
+        pending = new Map<string, PendingBatchEntry>();
         pendingBatchByLabel.set(label, pending);
       }
 
-      const readyIds = new Set<string>();
+      const now = Date.now();
       for (const ev of events) {
         if (ev.method === "Network.responseReceived") {
           const resp = ev.params?.response as { url?: string; status?: number } | undefined;
           const reqId = ev.params?.requestId as string | undefined;
           if (reqId && resp?.url?.includes("/batchexecute") && resp.status === 200) {
-            pending.add(reqId);
+            if (!pending.has(reqId)) {
+              pending.set(reqId, { addedAt: now, finished: false, attempts: 0 });
+            }
           }
         } else if (ev.method === "Network.loadingFinished") {
           const reqId = ev.params?.requestId as string | undefined;
-          if (reqId && pending.has(reqId)) {
-            readyIds.add(reqId);
+          const entry = reqId ? pending.get(reqId) : undefined;
+          if (entry) {
+            entry.finished = true;
           }
         } else if (ev.method === "Network.loadingFailed") {
           const reqId = ev.params?.requestId as string | undefined;
@@ -616,15 +610,26 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
         }
       }
 
-      // Also attempt to read any still-pending IDs in case loadingFinished arrived earlier or in the same batch
-      for (const reqId of pending) {
-        readyIds.add(reqId);
+      const readyIds: string[] = [];
+      for (const [reqId, entry] of pending.entries()) {
+        if (now - entry.addedAt > 15_000) {
+          pending.delete(reqId);
+          continue;
+        }
+        // Only query body once Chromium signaled loadingFinished, or after a brief grace period
+        // in case loadingFinished arrived before/without tracking.
+        if (entry.finished || now - entry.addedAt >= 1200) {
+          readyIds.push(reqId);
+        }
       }
 
       const texts: string[] = [];
       for (const reqId of readyIds) {
+        const entry = pending.get(reqId);
+        if (!entry) continue;
+        entry.attempts += 1;
         try {
-          const bodyResp = (await page.cdp("Network.getResponseBody", { requestId: reqId }, { timeout: 3000 })) as
+          const bodyResp = (await page.cdp("Network.getResponseBody", { requestId: reqId }, { timeout: 1500 })) as
             | { body?: string; base64Encoded?: boolean }
             | undefined;
           if (bodyResp?.body) {
@@ -635,8 +640,9 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
           }
           pending.delete(reqId);
         } catch {
-          // Body may not be ready yet or already evicted from Chromium's buffer
-          if (pending.size > 150) {
+          // If loading already finished, Chromium has already evicted or has no body for this request.
+          // Otherwise allow at most 2 attempts before dropping to avoid repeated CDP timeout stalls.
+          if (entry.finished || entry.attempts >= 2 || Date.now() - entry.addedAt > 15_000) {
             pending.delete(reqId);
           }
         }
@@ -917,7 +923,9 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
       const entry = pendingDownloads.get(id);
       if (!entry) throw new Error(`Download handle "${id}" not found.`);
       try {
+        const waitStartedAt = Date.now();
         const dl = await entry.promise;
+        const waitDownloadEventMs = Date.now() - waitStartedAt;
         const preFailure = await dl.failure().catch(() => null);
         if (preFailure) {
           await dl.delete().catch(() => {});
@@ -931,6 +939,7 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
           ? path.resolve(String(params.outputPath))
           : resolveUniqueFilePath(targetDir, suggestedFilename || `flow-download-${Date.now()}`);
         fs.mkdirSync(path.dirname(finalPath), { recursive: true });
+        const saveStartedAt = Date.now();
         try {
           await dl.saveAs(finalPath);
         } catch (saveErr) {
@@ -941,6 +950,7 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
           }
           throw saveErr;
         }
+        const saveFileMs = Date.now() - saveStartedAt;
         const failure = await dl.failure().catch(() => null);
         if (failure) {
           throw new Error(`Ego download failed/blocked: ${failure}`);
@@ -955,6 +965,10 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
           bytes: stat.size,
           suggestedFilename,
           url,
+          timings: {
+            waitDownloadEventMs,
+            saveFileMs,
+          },
         };
       } finally {
         pendingDownloads.delete(id);

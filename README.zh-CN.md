@@ -76,7 +76,8 @@ node dist/scripts/watch-job.js --job "/absolute/path/to/job.json"
 
 - **等待时长**　异步监听图片默认等 360 秒，视频等 600 秒。客户端没有终端权限时，可设置 `waitForCompletion: true` 在 MCP 调用内同步等待，图片默认 180 秒，视频默认 300 秒。两种模式都可用 `timeoutSeconds` 调整。
 - **等待超时**　先查看 Flow 中的任务状态，避免重复提交。给原监听命令追加 `--timeout 900` 即可继续跟踪同一个任务。
-- **并发任务**　监听程序通过比较提交前后的项目素材来识别结果。同一项目内同时上传或生成同类型素材可能导致误判，建议分开执行。
+- **并发任务与批量监听**　支持在同一项目内连续并发提交多个不同 prompt 的 `flow_generate_image` / `flow_generate_video`（`waitForCompletion: false`）。每次提交都会在项目任务队列（`jobs/queue-<projectId>.json`）中自动分配波次槽位 / 追踪 ID，各任务完成后只会认领并下载属于自己的素材到各自的 `outputDir`，无需等待同批其他较慢任务。批量监听时建议将多个任务交给同一个监听进程（`node dist/scripts/watch-job.js --job "<job1>" --job "<job2>" ...`），减少浏览器锁竞争与额外 worker 开销；并行跑多个 `watch-job` 进程也会通过共享队列协调认领。批量生成期间请避免在浏览器内手动删除生成中卡片或穿插手动生成。
+- **下载自动重试与耗时埋点**　`watch-job` 对偶发的下载事件超时或菜单瞬时失败默认自动重试 2 次（可用 `--download-retries` / `--download-timeout` 调整），下载文件名会自动清洗截断省略号 `…` 等异常字符，并输出分阶段耗时（`settle` / `open` / `trig` / `wait` / `save`）。
 
 **预览视频。** 将以下参数传给 `flow_generate_video`。需要首尾帧时，用 `mode: "frames"` 搭配 `startFrameFile` 或 `endFrameFile`。使用参考素材时，用 `mode: "ingredients"` 搭配 `referenceFiles` 或 `referenceAssetTitles`。
 

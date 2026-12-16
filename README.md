@@ -76,7 +76,8 @@ The watcher checks for new assets every 3 seconds, releasing the shared browser 
 
 - **Timeouts** default to 360 seconds for images and 600 for videos. For clients without shell access, `waitForCompletion: true` waits inside the MCP call for 180 or 300 seconds respectively. Override either mode with `timeoutSeconds`.
 - **If a wait times out**, check Flow before submitting again. You can rerun the original watcher with `--timeout 900` to keep watching the same job.
-- **Keep jobs separate.** The watcher compares project assets against a snapshot taken before submission. Concurrent uploads or generations of the same type in one project can be mistaken for each other.
+- **Concurrent batching.** You can submit multiple `flow_generate_image` or `flow_generate_video` calls (`waitForCompletion: false`) back-to-back in the same project. Each submission is registered in a per-project wave queue (`jobs/queue-<projectId>.json`) with slot/ID attribution so concurrent jobs claim and download only their own outputs into their own `outputDir` as soon as they finish. To watch a whole batch with a single browser worker, pass `--job` multiple times (`node dist/scripts/watch-job.js --job "<job1>" --job "<job2>" ...`). Avoid manually deleting in-flight tiles or submitting unrelated manual generations in the browser mid-wave.
+- **Download retries & timings.** `watch-job` automatically retries transient download timeouts/menu glitches (configurable via `--download-retries <n>` and `--download-timeout <sec>`), sanitizes truncation ellipses (`…`) out of local filenames, and reports per-stage download timings (`open`, `trig`, `wait`, `save`).
 
 **Preview a video.** Pass these arguments to `flow_generate_video`. For a start or end frame, use `mode: "frames"` with `startFrameFile` or `endFrameFile`. For reference assets, use `mode: "ingredients"` with `referenceFiles` or `referenceAssetTitles`.
 
