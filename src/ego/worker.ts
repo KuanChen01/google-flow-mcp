@@ -1,0 +1,716 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+
+interface EgoProfileInfo {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+interface EgoTaskSpaceSummary {
+  id: number;
+  name: string;
+  ownership: "agent" | "user" | "agentDelegatedToUser" | string;
+  profileId?: string;
+  profileName?: string;
+  pinned?: boolean;
+  recentTabTitles?: string[];
+}
+
+interface EgoTabInfo {
+  label?: string;
+  page: EgoPageHandle;
+  targetId?: string;
+  title?: string;
+  url?: string;
+  active?: boolean;
+  openedBy?: string;
+}
+
+interface EgoFileChooserHandle {
+  isMultiple(): boolean;
+  setFiles(pathOrPaths: string | string[]): Promise<unknown>;
+}
+
+interface EgoDownloadHandle {
+  url(): string;
+  suggestedFilename(): string;
+  saveAs(absolutePath: string): Promise<void>;
+  path(): Promise<string>;
+  failure(): Promise<string | null>;
+  cancel(): Promise<void>;
+  delete(): Promise<void>;
+}
+
+interface EgoPageHandle {
+  label: string;
+  spaceId: number;
+  openedBy: string;
+  targetId: string;
+  url(): Promise<string>;
+  title(): Promise<string>;
+  info(): Promise<{ url: string; title: string; viewport?: unknown; scroll?: unknown; dialog?: unknown }>;
+  goto(url: string, opts?: { referer?: string; timeout?: number; waitUntil?: string }): Promise<unknown>;
+  reload(opts?: { timeout?: number; waitUntil?: string }): Promise<unknown>;
+  waitForTimeout(ms: number): Promise<void>;
+  evaluate(fnOrString: unknown, arg?: unknown): Promise<unknown>;
+  screenshot(opts?: { path?: string; fullPage?: boolean }): Promise<string>;
+  cdp(method: string, params?: Record<string, unknown>, opts?: { timeout?: number }): Promise<unknown>;
+  events(): Promise<Array<{ method?: string; params?: Record<string, unknown>; sessionId?: string }>>;
+  waitForFileChooser(opts?: { timeout?: number }): Promise<EgoFileChooserHandle>;
+  waitForEvent(event: "download" | "popup", opts?: { timeout?: number }): Promise<EgoDownloadHandle>;
+  close(): Promise<void>;
+  mouse: {
+    click(x: number, y: number, opts?: Record<string, unknown>): Promise<unknown>;
+    move(x: number, y: number, opts?: Record<string, unknown>): Promise<unknown>;
+    down(opts?: Record<string, unknown>): Promise<unknown>;
+    up(opts?: Record<string, unknown>): Promise<unknown>;
+    wheel(deltaX: number, deltaY: number, opts?: Record<string, unknown>): Promise<unknown>;
+  };
+  keyboard: {
+    down(key: string): Promise<unknown>;
+    up(key: string): Promise<unknown>;
+    press(chord: string, opts?: Record<string, unknown>): Promise<unknown>;
+    type(text: string, opts?: Record<string, unknown>): Promise<unknown>;
+    insertText(text: string): Promise<unknown>;
+    paste(text: string): Promise<unknown>;
+  };
+}
+
+interface EgoTaskSpaceHandle {
+  spaceId: number;
+  name: string;
+  ownership: string;
+  page(label: string): EgoPageHandle;
+  userPage(): EgoPageHandle | undefined;
+  pages(): Promise<EgoPageHandle[]>;
+  tabs(): Promise<EgoTabInfo[]>;
+  newPage(): Promise<EgoPageHandle>;
+  handOff(): Promise<void>;
+  finish(opts: { keep: "all" | string[] }): Promise<void>;
+  cdp(method: string, params?: Record<string, unknown>, opts?: { timeout?: number }): Promise<unknown>;
+}
+
+declare function profiles(): Promise<EgoProfileInfo[]>;
+declare function listTaskSpaces(): Promise<EgoTaskSpaceSummary[]>;
+declare function createTaskSpace(name: string, opts?: { profileId?: string }): Promise<EgoTaskSpaceHandle>;
+declare function useTaskSpace(nameOrId: string | number): Promise<EgoTaskSpaceHandle>;
+declare function claimTaskSpace(nameOrId: string | number): Promise<EgoTaskSpaceHandle>;
+declare function takeOverTaskSpace(nameOrId: string | number): Promise<EgoTaskSpaceHandle>;
+
+interface RpcRequest {
+  id: number;
+  method: string;
+  params?: Record<string, any>;
+}
+
+interface SpaceMeta {
+  spaceId: number;
+  spaceName: string;
+  ownership: string;
+  profileId?: string;
+  profileName?: string;
+}
+
+function isFlowUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.hostname === "flow.google.com" ||
+      (parsed.hostname === "labs.google" && parsed.pathname.includes("/flow")) ||
+      parsed.hostname.endsWith(".labs.google")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isGoogleAuthUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.hostname === "accounts.google.com" ||
+      parsed.hostname === "consent.google.com" ||
+      parsed.hostname === "myaccount.google.com"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isUnusableInternalUrl(url?: string): boolean {
+  if (!url) return false;
+  return url.startsWith("devtools://") || url.startsWith("chrome-extension://");
+}
+
+function sanitizeFilename(name: string): string {
+  return name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim() || `flow-asset-${Date.now()}`;
+}
+
+function resolveUniqueFilePath(dir: string, filename: string): string {
+  const safe = sanitizeFilename(filename);
+  const parsed = path.parse(safe);
+  let candidate = path.join(dir, safe);
+  let counter = 1;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(dir, `${parsed.name}_${counter}${parsed.ext}`);
+    counter += 1;
+  }
+  return candidate;
+}
+
+let activeSpace: EgoTaskSpaceHandle | null = null;
+let activeSpaceMeta: SpaceMeta | null = null;
+const networkEnabledTargets = new Set<string>();
+const pendingBatchByLabel = new Map<string, Set<string>>();
+const pendingFileChoosers = new Map<
+  string,
+  { promise: Promise<EgoFileChooserHandle>; chooser?: EgoFileChooserHandle }
+>();
+const pendingDownloads = new Map<string, { promise: Promise<EgoDownloadHandle> }>();
+
+async function ensureSpace(params: {
+  spaceName: string;
+  profile?: string;
+  createIfMissing?: boolean;
+}): Promise<{
+  space: EgoTaskSpaceHandle;
+  meta: SpaceMeta;
+  created: boolean;
+  availableProfiles: EgoProfileInfo[];
+}> {
+  const spaceName = params.spaceName || "Google Flow";
+  const createIfMissing = params.createIfMissing ?? true;
+  const availableProfiles = await profiles().catch(() => [] as EgoProfileInfo[]);
+  const spaces = await listTaskSpaces();
+  const existing = spaces.find((s) => s.name === spaceName);
+
+  if (existing) {
+    let handle: EgoTaskSpaceHandle;
+    if (existing.ownership === "agent") {
+      handle = await useTaskSpace(existing.name);
+    } else if (existing.ownership === "agentDelegatedToUser") {
+      handle = await takeOverTaskSpace(existing.name);
+    } else {
+      handle = await claimTaskSpace(existing.name);
+    }
+    const meta: SpaceMeta = {
+      spaceId: handle.spaceId,
+      spaceName: handle.name || existing.name,
+      ownership: handle.ownership || "agent",
+      profileId: existing.profileId,
+      profileName: existing.profileName,
+    };
+    activeSpace = handle;
+    activeSpaceMeta = meta;
+    return { space: handle, meta, created: false, availableProfiles };
+  }
+
+  if (!createIfMissing) {
+    throw new Error(
+      `Ego TaskSpace "${spaceName}" does not exist yet. Call flow_connect with launch=true first.`,
+    );
+  }
+
+  let profileId: string | undefined;
+  let profileName: string | undefined;
+  if (params.profile?.trim()) {
+    const needle = params.profile.trim().toLowerCase();
+    const matched =
+      availableProfiles.find((p) => p.id.toLowerCase() === needle) ||
+      availableProfiles.find((p) => p.name.toLowerCase() === needle) ||
+      availableProfiles.find((p) => p.name.toLowerCase().includes(needle));
+    if (!matched) {
+      const choices = availableProfiles.map((p) => `${p.id} (${p.name}${p.isDefault ? ", default" : ""})`).join(", ");
+      throw new Error(`Ego profile "${params.profile}" not found. Available profiles: ${choices || "(none)"}`);
+    }
+    profileId = matched.id;
+    profileName = matched.name;
+  } else {
+    const def = availableProfiles.find((p) => p.isDefault);
+    profileId = def?.id;
+    profileName = def?.name;
+  }
+
+  const handle = await createTaskSpace(spaceName, profileId ? { profileId } : undefined);
+  const meta: SpaceMeta = {
+    spaceId: handle.spaceId,
+    spaceName: handle.name || spaceName,
+    ownership: handle.ownership || "agent",
+    profileId,
+    profileName,
+  };
+  activeSpace = handle;
+  activeSpaceMeta = meta;
+  return { space: handle, meta, created: true, availableProfiles };
+}
+
+function requireSpace(): EgoTaskSpaceHandle {
+  if (!activeSpace) {
+    throw new Error("No active Ego TaskSpace. Call ensureSpace / getFlowTab first.");
+  }
+  return activeSpace;
+}
+
+function getPage(label: string): EgoPageHandle {
+  return requireSpace().page(label);
+}
+
+async function ensureNetworkEnabled(page: EgoPageHandle): Promise<void> {
+  const key = page.targetId || `${page.spaceId}:${page.label}`;
+  if (networkEnabledTargets.has(key)) return;
+  try {
+    await page.cdp("Network.enable");
+    networkEnabledTargets.add(key);
+  } catch {
+    // Best-effort; non-fatal if target rejects Network.enable
+  }
+}
+
+async function handleMethod(method: string, params: Record<string, any> = {}): Promise<unknown> {
+  switch (method) {
+    case "ping":
+      return { ok: true, nodeVersion: process.version };
+
+    case "profiles":
+      return await profiles();
+
+    case "listSpaces":
+      return await listTaskSpaces();
+
+    case "ensureSpace": {
+      const res = await ensureSpace({
+        spaceName: params.spaceName,
+        profile: params.profile,
+        createIfMissing: params.createIfMissing,
+      });
+      return {
+        ...res.meta,
+        created: res.created,
+        availableProfiles: res.availableProfiles,
+      };
+    }
+
+    case "handOffSpace": {
+      if (!activeSpace) return { handedOff: false };
+      await activeSpace.handOff();
+      if (activeSpaceMeta) {
+        activeSpaceMeta = { ...activeSpaceMeta, ownership: "agentDelegatedToUser" };
+      }
+      return { handedOff: true, space: activeSpaceMeta };
+    }
+
+    case "finishSpace": {
+      if (!activeSpace) return { finished: false };
+      await activeSpace.finish({ keep: params.keep ?? [] });
+      activeSpace = null;
+      activeSpaceMeta = null;
+      networkEnabledTargets.clear();
+      return { finished: true };
+    }
+
+    case "getFlowTab": {
+      const ensured = await ensureSpace({
+        spaceName: params.spaceName,
+        profile: params.profile,
+        createIfMissing: params.createIfMissing ?? true,
+      });
+      const space = ensured.space;
+      const flowUrl = String(params.flowUrl || "https://flow.google.com/");
+      const navigate = params.navigate ?? true;
+
+      const tabs = await space.tabs();
+      const labeledTabs = tabs.filter((t) => Boolean(t.label && t.page));
+
+      let chosen =
+        labeledTabs.find((t) => isFlowUrl(t.url)) ||
+        labeledTabs.find((t) => isGoogleAuthUrl(t.url)) ||
+        labeledTabs.find((t) => !isUnusableInternalUrl(t.url));
+
+      let page: EgoPageHandle;
+      if (chosen) {
+        page = chosen.page;
+      } else {
+        page = await space.newPage();
+      }
+
+      await ensureNetworkEnabled(page);
+
+      let currentUrl = await page.url().catch(() => chosen?.url || "");
+      if (navigate && !isFlowUrl(currentUrl) && !isGoogleAuthUrl(currentUrl)) {
+        await page.goto(flowUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+        currentUrl = await page.url().catch(() => flowUrl);
+      }
+
+      const title = await page.title().catch(() => "");
+      return {
+        label: page.label,
+        targetId: page.targetId,
+        openedBy: page.openedBy,
+        url: currentUrl,
+        title,
+        space: ensured.meta,
+        createdSpace: ensured.created,
+        availableProfiles: ensured.availableProfiles,
+      };
+    }
+
+    case "page.url": {
+      const page = getPage(params.pageLabel);
+      return { url: await page.url() };
+    }
+
+    case "page.title": {
+      const page = getPage(params.pageLabel);
+      return { title: await page.title() };
+    }
+
+    case "page.info": {
+      const page = getPage(params.pageLabel);
+      return await page.info();
+    }
+
+    case "page.goto": {
+      const page = getPage(params.pageLabel);
+      await ensureNetworkEnabled(page);
+      await page.goto(params.url, {
+        waitUntil: params.waitUntil || "domcontentloaded",
+        timeout: params.timeout ?? 45_000,
+      });
+      return { url: await page.url() };
+    }
+
+    case "page.reload": {
+      const page = getPage(params.pageLabel);
+      await ensureNetworkEnabled(page);
+      await page.reload({
+        waitUntil: params.waitUntil || "domcontentloaded",
+        timeout: params.timeout ?? 45_000,
+      });
+      return { url: await page.url() };
+    }
+
+    case "page.waitForTimeout": {
+      const page = getPage(params.pageLabel);
+      await page.waitForTimeout(Number(params.timeout) || 0);
+      return { url: await page.url().catch(() => undefined) };
+    }
+
+    case "page.evaluate": {
+      const page = getPage(params.pageLabel);
+      const fnSource = String(params.fnSource || "").trim();
+      let value: unknown;
+      if (params.isFunction) {
+        // Compiled inside Node.js (NOT inside browser page), so page CSP never blocks it.
+        const compiled = new Function(`return (${fnSource})`)();
+        value = params.hasArg ? await page.evaluate(compiled, params.arg) : await page.evaluate(compiled);
+      } else {
+        value = await page.evaluate(fnSource);
+      }
+      return { value };
+    }
+
+    case "page.screenshot": {
+      const page = getPage(params.pageLabel);
+      const savedPath = await page.screenshot({
+        path: params.path,
+        fullPage: Boolean(params.fullPage),
+      });
+      return { path: savedPath || params.path };
+    }
+
+    case "page.cdp": {
+      const page = getPage(params.pageLabel);
+      return await page.cdp(
+        params.method,
+        params.cdpParams,
+        params.timeout ? { timeout: params.timeout } : undefined,
+      );
+    }
+
+    case "task.cdp": {
+      const space = requireSpace();
+      return await space.cdp(
+        params.method,
+        params.cdpParams,
+        params.timeout ? { timeout: params.timeout } : undefined,
+      );
+    }
+
+    case "page.drainBatchExecute": {
+      const label = String(params.pageLabel);
+      const page = getPage(label);
+      await ensureNetworkEnabled(page);
+      const events = await page.events().catch(() => []);
+      let pending = pendingBatchByLabel.get(label);
+      if (!pending) {
+        pending = new Set<string>();
+        pendingBatchByLabel.set(label, pending);
+      }
+
+      const readyIds = new Set<string>();
+      for (const ev of events) {
+        if (ev.method === "Network.responseReceived") {
+          const resp = ev.params?.response as { url?: string; status?: number } | undefined;
+          const reqId = ev.params?.requestId as string | undefined;
+          if (reqId && resp?.url?.includes("/batchexecute") && resp.status === 200) {
+            pending.add(reqId);
+          }
+        } else if (ev.method === "Network.loadingFinished") {
+          const reqId = ev.params?.requestId as string | undefined;
+          if (reqId && pending.has(reqId)) {
+            readyIds.add(reqId);
+          }
+        } else if (ev.method === "Network.loadingFailed") {
+          const reqId = ev.params?.requestId as string | undefined;
+          if (reqId) pending.delete(reqId);
+        }
+      }
+
+      // Also attempt to read any still-pending IDs in case loadingFinished arrived earlier or in the same batch
+      for (const reqId of pending) {
+        readyIds.add(reqId);
+      }
+
+      const texts: string[] = [];
+      for (const reqId of readyIds) {
+        try {
+          const bodyResp = (await page.cdp("Network.getResponseBody", { requestId: reqId }, { timeout: 3000 })) as
+            | { body?: string; base64Encoded?: boolean }
+            | undefined;
+          if (bodyResp?.body) {
+            const text = bodyResp.base64Encoded
+              ? Buffer.from(bodyResp.body, "base64").toString("utf8")
+              : bodyResp.body;
+            texts.push(text);
+          }
+          pending.delete(reqId);
+        } catch {
+          // Body may not be ready yet or already evicted from Chromium's buffer
+          if (pending.size > 150) {
+            pending.delete(reqId);
+          }
+        }
+      }
+
+      return { texts };
+    }
+
+    case "page.mouse.click": {
+      const page = getPage(params.pageLabel);
+      await page.mouse.click(params.x, params.y, params.options);
+      return { url: await page.url().catch(() => undefined) };
+    }
+
+    case "page.mouse.move": {
+      const page = getPage(params.pageLabel);
+      await page.mouse.move(params.x, params.y, params.options);
+      return { ok: true };
+    }
+
+    case "page.mouse.down": {
+      const page = getPage(params.pageLabel);
+      await page.mouse.down(params.options);
+      return { ok: true };
+    }
+
+    case "page.mouse.up": {
+      const page = getPage(params.pageLabel);
+      await page.mouse.up(params.options);
+      return { url: await page.url().catch(() => undefined) };
+    }
+
+    case "page.mouse.wheel": {
+      const page = getPage(params.pageLabel);
+      await page.mouse.wheel(params.deltaX, params.deltaY, params.options);
+      return { ok: true };
+    }
+
+    case "page.keyboard.down": {
+      const page = getPage(params.pageLabel);
+      await page.keyboard.down(params.key);
+      return { ok: true };
+    }
+
+    case "page.keyboard.up": {
+      const page = getPage(params.pageLabel);
+      await page.keyboard.up(params.key);
+      return { ok: true };
+    }
+
+    case "page.keyboard.press": {
+      const page = getPage(params.pageLabel);
+      await page.keyboard.press(params.key, params.options);
+      return { url: await page.url().catch(() => undefined) };
+    }
+
+    case "page.keyboard.type": {
+      const page = getPage(params.pageLabel);
+      await page.keyboard.type(params.text, params.options);
+      return { ok: true };
+    }
+
+    case "page.keyboard.insertText": {
+      const page = getPage(params.pageLabel);
+      await page.keyboard.insertText(params.text);
+      return { ok: true };
+    }
+
+    case "fileChooser.arm": {
+      const page = getPage(params.pageLabel);
+      const id = crypto.randomBytes(8).toString("hex");
+      const promise = page.waitForFileChooser({ timeout: params.timeout ?? 10_000 });
+      promise.catch(() => {});
+      pendingFileChoosers.set(id, { promise });
+      return { id };
+    }
+
+    case "fileChooser.wait": {
+      const id = String(params.id);
+      const entry = pendingFileChoosers.get(id);
+      if (!entry) throw new Error(`FileChooser handle "${id}" not found.`);
+      try {
+        entry.chooser = await entry.promise;
+        return { id };
+      } catch (err) {
+        pendingFileChoosers.delete(id);
+        throw err;
+      }
+    }
+
+    case "fileChooser.setFiles": {
+      const id = String(params.id);
+      const entry = pendingFileChoosers.get(id);
+      if (!entry?.chooser) throw new Error(`FileChooser "${id}" is not ready.`);
+      try {
+        await entry.chooser.setFiles(params.files);
+        return { ok: true };
+      } finally {
+        pendingFileChoosers.delete(id);
+      }
+    }
+
+    case "fileChooser.cancel": {
+      pendingFileChoosers.delete(String(params.id));
+      return { ok: true };
+    }
+
+    case "download.arm": {
+      const page = getPage(params.pageLabel);
+      const id = crypto.randomBytes(8).toString("hex");
+      const promise = page.waitForEvent("download", { timeout: params.timeout ?? 120_000 });
+      promise.catch(() => {});
+      pendingDownloads.set(id, { promise });
+      return { id };
+    }
+
+    case "download.complete": {
+      const id = String(params.id);
+      const entry = pendingDownloads.get(id);
+      if (!entry) throw new Error(`Download handle "${id}" not found.`);
+      try {
+        const dl = await entry.promise;
+        const suggestedFilename = dl.suggestedFilename() || "";
+        const url = dl.url() || "";
+        const targetDir = path.resolve(String(params.targetDir));
+        fs.mkdirSync(targetDir, { recursive: true });
+        const finalPath = params.outputPath
+          ? path.resolve(String(params.outputPath))
+          : resolveUniqueFilePath(targetDir, suggestedFilename || `flow-download-${Date.now()}`);
+        fs.mkdirSync(path.dirname(finalPath), { recursive: true });
+        await dl.saveAs(finalPath);
+        const failure = await dl.failure().catch(() => null);
+        if (failure) {
+          throw new Error(`Ego download failed: ${failure}`);
+        }
+        if (!fs.existsSync(finalPath)) {
+          throw new Error(`Ego reported download complete, but file not found at ${finalPath}`);
+        }
+        const stat = fs.statSync(finalPath);
+        return {
+          filePath: finalPath,
+          filename: path.basename(finalPath),
+          bytes: stat.size,
+          suggestedFilename,
+          url,
+        };
+      } finally {
+        pendingDownloads.delete(id);
+      }
+    }
+
+    case "download.cancel": {
+      pendingDownloads.delete(String(params.id));
+      return { ok: true };
+    }
+
+    default:
+      throw new Error(`Unknown Ego worker method: ${method}`);
+  }
+}
+
+async function startWorker(): Promise<void> {
+  const bootstrap = (globalThis as Record<string, unknown>).__FLOW_EGO_BOOTSTRAP__ as
+    | { port?: number; token?: string }
+    | undefined;
+  if (!bootstrap?.port || !bootstrap?.token) {
+    throw new Error("Missing __FLOW_EGO_BOOTSTRAP__ { port, token }.");
+  }
+
+  const socket = net.createConnection(bootstrap.port, "127.0.0.1");
+  socket.setNoDelay(true);
+
+  await new Promise<void>((resolve, reject) => {
+    socket.once("connect", resolve);
+    socket.once("error", reject);
+  });
+
+  const send = (payload: unknown) => {
+    if (!socket.destroyed && socket.writable) {
+      socket.write(`${JSON.stringify(payload)}\n`);
+    }
+  };
+
+  send({ type: "auth", token: bootstrap.token });
+
+  let buffer = "";
+  socket.setEncoding("utf8");
+  socket.on("data", (chunk: string) => {
+    buffer += chunk;
+    let idx: number;
+    while ((idx = buffer.indexOf("\n")) !== -1) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (!line) continue;
+      let req: RpcRequest;
+      try {
+        req = JSON.parse(line) as RpcRequest;
+      } catch {
+        continue;
+      }
+      handleMethod(req.method, req.params)
+        .then((result) => send({ id: req.id, ok: true, result }))
+        .catch((err) => {
+          const error = err instanceof Error ? err : new Error(String(err));
+          const code = (err as { code?: string })?.code;
+          send({ id: req.id, ok: false, error: error.message, code });
+        });
+    }
+  });
+
+  const shutdown = () => {
+    process.exit(0);
+  };
+  socket.on("close", shutdown);
+  socket.on("end", shutdown);
+  socket.on("error", shutdown);
+}
+
+startWorker().catch((err) => {
+  process.stderr.write(`[ego-worker] fatal: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exit(1);
+});

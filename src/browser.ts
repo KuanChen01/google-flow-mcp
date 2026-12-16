@@ -2,7 +2,17 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
-import { ensureDir, type FlowConfig } from "./config.js";
+import {
+  ensureDir,
+  inferBrowserLabel,
+  resolveBackend,
+  type BrowserBackend,
+  type FlowConfig,
+  type ResolvedBackend,
+} from "./config.js";
+import { EgoBridge, type EgoFlowTabResult, type EgoProfileInfo, type EgoSpaceInfo } from "./ego/bridge.js";
+import { EgoPage } from "./ego/locator.js";
+import type { FlowPage } from "./page-types.js";
 
 export type FlowGateState =
   | "ready"
@@ -19,6 +29,7 @@ export interface PageHealth {
   title: string;
   accountLabel?: string;
   reason?: string;
+  handedOff?: boolean;
 }
 
 export interface CdpDownloadResult {
@@ -27,6 +38,24 @@ export interface CdpDownloadResult {
   bytes: number;
   suggestedFilename: string;
   url: string;
+}
+
+export interface EgoRuntimeDetails {
+  spaceId?: number;
+  spaceName: string;
+  ownership?: string;
+  profileId?: string;
+  profileName?: string;
+  pageLabel?: string;
+  handedOff?: boolean;
+  availableProfiles?: EgoProfileInfo[];
+}
+
+export interface BrowserRuntimeInfo {
+  backend: ResolvedBackend;
+  browserName: string;
+  cdpUrl?: string;
+  ego?: EgoRuntimeDetails;
 }
 
 export async function isCdpEndpointReady(cdpUrl: string, timeoutMs = 1500): Promise<boolean> {
@@ -42,7 +71,12 @@ export async function isCdpEndpointReady(cdpUrl: string, timeoutMs = 1500): Prom
   }
 }
 
-export async function launchVisibleChrome(config: FlowConfig, startUrl?: string): Promise<void> {
+export async function launchVisibleBrowser(config: FlowConfig, startUrl?: string): Promise<void> {
+  if (!config.browserPath || !fs.existsSync(config.browserPath)) {
+    throw new Error(
+      `Could not find browser executable (${config.browserPath || "unset"}). Install ego lite / Chrome / Edge or set FLOW_BROWSER_PATH / FLOW_CHROME_PATH.`,
+    );
+  }
   ensureDir(config.profileDir);
 
   const alreadyRunning = await isCdpEndpointReady(config.cdpUrl, 1200);
@@ -66,7 +100,7 @@ export async function launchVisibleChrome(config: FlowConfig, startUrl?: string)
 
   args.push(startUrl || config.flowUrl);
 
-  const child = spawn(config.chromePath, args, {
+  const child = spawn(config.browserPath, args, {
     detached: true,
     stdio: "ignore",
     windowsHide: false,
@@ -82,9 +116,12 @@ export async function launchVisibleChrome(config: FlowConfig, startUrl?: string)
   }
 
   throw new Error(
-    `Launched Chrome (${config.chromePath}) with profile ${config.profileDir}, but CDP endpoint ${config.cdpUrl} did not become ready within 20s.`,
+    `Launched ${inferBrowserLabel("cdp", config.browserPath)} (${config.browserPath}) with profile ${config.profileDir}, but CDP endpoint ${config.cdpUrl} did not become ready within 20s.`,
   );
 }
+
+/** Backwards-compatible alias for launchVisibleBrowser */
+export const launchVisibleChrome = launchVisibleBrowser;
 
 export function isFlowUrl(url: string): boolean {
   try {
@@ -169,28 +206,162 @@ interface SharedLockPayload {
   pid: number;
   acquiredAt: number;
   heartbeatAt: number;
-  cdpUrl: string;
+  backend: ResolvedBackend;
+  cdpUrl?: string;
+  egoSpaceName?: string;
 }
 
 export class FlowBrowserManager {
+  private activeBackend: ResolvedBackend;
+  private runtimeSpaceName: string;
+  private runtimeProfile?: string;
+
+  // CDP / Playwright state
   private browser: Browser | null = null;
-  private page: Page | null = null;
+  private cdpPage: Page | null = null;
+
+  // Ego-Native state
+  private egoBridge: EgoBridge | null = null;
+  private egoPage: EgoPage | null = null;
+  private egoSpaceInfo: EgoSpaceInfo | null = null;
+  private egoAvailableProfiles: EgoProfileInfo[] = [];
+  private egoHandedOff = false;
+
+  // Shared state
   private lockChain: Promise<void> = Promise.resolve();
   private heldLockPath: string | null = null;
   private exitCleanupRegistered = false;
   private readonly hookedPages = new WeakSet<Page>();
   private readonly asbToMediaId = new Map<string, string>();
   private readonly syncedProjects = new Set<string>();
-  private windowState?: { page: Page; minimized: boolean };
+  private windowState?: { page: FlowPage; minimized: boolean };
 
-  constructor(public readonly config: FlowConfig) {}
+  constructor(public readonly config: FlowConfig) {
+    this.activeBackend = config.resolvedBackend;
+    this.runtimeSpaceName = config.egoSpaceName;
+    this.runtimeProfile = config.egoProfile;
+  }
+
+  getActiveBackend(): ResolvedBackend {
+    return this.activeBackend;
+  }
+
+  getBrowserDisplayName(): string {
+    return inferBrowserLabel(this.activeBackend, this.config.browserPath);
+  }
+
+  getRuntimeInfo(): BrowserRuntimeInfo {
+    if (this.activeBackend === "ego") {
+      return {
+        backend: "ego",
+        browserName: this.getBrowserDisplayName(),
+        ego: {
+          spaceId: this.egoSpaceInfo?.spaceId,
+          spaceName: this.egoSpaceInfo?.spaceName || this.runtimeSpaceName,
+          ownership: this.egoSpaceInfo?.ownership,
+          profileId: this.egoSpaceInfo?.profileId,
+          profileName: this.egoSpaceInfo?.profileName,
+          pageLabel: this.egoPage?.label,
+          handedOff: this.egoHandedOff || undefined,
+          availableProfiles: this.egoAvailableProfiles.length > 0 ? this.egoAvailableProfiles : undefined,
+        },
+      };
+    }
+    return {
+      backend: "cdp",
+      browserName: this.getBrowserDisplayName(),
+      cdpUrl: this.config.cdpUrl,
+    };
+  }
+
+  configureSession(options: { backend?: BrowserBackend; spaceName?: string; profile?: string } = {}): void {
+    if (options.backend) {
+      const next = resolveBackend(options.backend, this.config.egoBrowserPath, undefined);
+      if (next === "ego" && !this.config.egoBrowserPath) {
+        throw new Error(
+          "Requested backend='ego', but ego-browser executable was not found. Install ego lite or set FLOW_EGO_BROWSER_PATH.",
+        );
+      }
+      if (next !== this.activeBackend) {
+        this.activeBackend = next;
+        this.egoPage = null;
+        this.cdpPage = null;
+        this.windowState = undefined;
+      }
+    }
+    if (options.spaceName?.trim() && options.spaceName.trim() !== this.runtimeSpaceName) {
+      this.runtimeSpaceName = options.spaceName.trim();
+      this.egoPage = null;
+      this.egoSpaceInfo = null;
+      this.egoHandedOff = false;
+    }
+    if (options.profile !== undefined) {
+      this.runtimeProfile = options.profile.trim() || undefined;
+    }
+  }
+
+  async getPageUrl(page: FlowPage): Promise<string> {
+    if (typeof page.syncUrl === "function") {
+      return page.syncUrl();
+    }
+    return page.url();
+  }
+
+  async syncNetworkObservations(page: FlowPage): Promise<void> {
+    if (page instanceof EgoPage) {
+      const texts = await page.drainBatchExecute().catch(() => []);
+      for (const text of texts) {
+        this.ingestBatchExecuteText(text);
+      }
+    }
+  }
+
+  async handOffEgoControl(): Promise<boolean> {
+    if (this.activeBackend !== "ego" || !this.egoBridge?.isConnected()) {
+      return false;
+    }
+    try {
+      const res = await this.egoBridge.call<{ handedOff: boolean; space?: EgoSpaceInfo }>("handOffSpace", {}, { autoLaunch: false });
+      if (res.handedOff) {
+        this.egoHandedOff = true;
+        if (res.space) this.egoSpaceInfo = res.space;
+      }
+      return res.handedOff;
+    } catch {
+      return false;
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.egoBridge) {
+      await this.egoBridge.close().catch(() => {});
+      this.egoBridge = null;
+    }
+    this.egoPage = null;
+    this.cdpPage = null;
+    if (this.browser) {
+      await this.browser.close().catch(() => {});
+      this.browser = null;
+    }
+  }
 
   // Playwright emulates focus, so document.visibilityState may still say visible
   // while Windows throttles animation frames. Check lazily once per locked operation.
-  async useFastControls(page: Page): Promise<boolean> {
+  async useFastControls(page: FlowPage): Promise<boolean> {
     if (this.config.fastMinimizedControls === false) return false;
     if (this.windowState?.page === page) return this.windowState.minimized;
-    const cdp = await page.context().newCDPSession(page).catch(() => undefined);
+
+    if (page instanceof EgoPage) {
+      const info = await page
+        .cdp<{ bounds?: { windowState?: string } }>("Browser.getWindowForTarget", undefined, 3000)
+        .catch(() => undefined);
+      const minimized = info?.bounds?.windowState === "minimized";
+      this.windowState = { page, minimized };
+      return minimized;
+    }
+
+    const pwPage = page as unknown as Page;
+    const cdp = await pwPage.context?.()?.newCDPSession?.(pwPage).catch(() => undefined);
     if (!cdp) return false;
     try {
       const info = await cdp.send("Browser.getWindowForTarget").catch(() => undefined);
@@ -330,7 +501,9 @@ export class FlowBrowserManager {
         pid: process.pid,
         acquiredAt: now,
         heartbeatAt: now,
-        cdpUrl: this.config.cdpUrl,
+        backend: this.activeBackend,
+        cdpUrl: this.activeBackend === "cdp" ? this.config.cdpUrl : undefined,
+        egoSpaceName: this.activeBackend === "ego" ? this.runtimeSpaceName : undefined,
       };
 
       try {
@@ -448,6 +621,40 @@ export class FlowBrowserManager {
     }
   }
 
+  private getOrCreateEgoBridge(): EgoBridge {
+    if (!this.egoBridge) {
+      this.egoBridge = new EgoBridge(this.config);
+    }
+    return this.egoBridge;
+  }
+
+  private async getEgoFlowPage(options: { autoLaunch: boolean; navigate: boolean }): Promise<EgoPage> {
+    const bridge = this.getOrCreateEgoBridge();
+    const res = await bridge.call<EgoFlowTabResult>(
+      "getFlowTab",
+      {
+        spaceName: this.runtimeSpaceName,
+        profile: this.runtimeProfile,
+        createIfMissing: options.autoLaunch,
+        flowUrl: this.config.flowUrl,
+        navigate: options.navigate,
+      },
+      { autoLaunch: options.autoLaunch, timeoutMs: 60_000 },
+    );
+
+    this.egoSpaceInfo = res.space;
+    this.egoAvailableProfiles = res.availableProfiles || [];
+    this.egoHandedOff = false;
+
+    if (this.egoPage && this.egoPage.label === res.label && this.egoPage.targetId === res.targetId && !this.egoPage.isClosed()) {
+      await this.egoPage.syncUrl().catch(() => {});
+      return this.egoPage;
+    }
+
+    this.egoPage = new EgoPage(bridge, res.label, res.targetId, res.url);
+    return this.egoPage;
+  }
+
   async connect(autoLaunch = true): Promise<Browser> {
     if (this.browser && this.browser.isConnected()) {
       return this.browser;
@@ -457,17 +664,17 @@ export class FlowBrowserManager {
     if (!ready) {
       if (!autoLaunch) {
         throw new Error(
-          `Chrome CDP endpoint ${this.config.cdpUrl} is not reachable. Call flow_connect with launch=true first.`,
+          `Browser CDP endpoint ${this.config.cdpUrl} is not reachable. Call flow_connect with launch=true first.`,
         );
       }
-      await launchVisibleChrome(this.config);
+      await launchVisibleBrowser(this.config);
     }
 
     const browser = await chromium.connectOverCDP(this.config.cdpUrl);
     browser.on("disconnected", () => {
       if (this.browser === browser) {
         this.browser = null;
-        this.page = null;
+        this.cdpPage = null;
       }
     });
     this.browser = browser;
@@ -483,20 +690,20 @@ export class FlowBrowserManager {
     return browser.newContext();
   }
 
-  async getFlowPage(options: { autoLaunch?: boolean; navigate?: boolean } = {}): Promise<Page> {
-    const { autoLaunch = true, navigate = true } = options;
+  private async getCdpFlowPage(options: { autoLaunch: boolean; navigate: boolean }): Promise<Page> {
+    const { autoLaunch, navigate } = options;
     const wasReachable = await isCdpEndpointReady(this.config.cdpUrl, 800);
     const context = await this.getContext(autoLaunch);
 
-    if (this.page && !this.page.isClosed()) {
-      const currentUrl = this.page.url();
+    if (this.cdpPage && !this.cdpPage.isClosed()) {
+      const currentUrl = this.cdpPage.url();
       if (!navigate || isFlowUrl(currentUrl) || isGoogleAuthUrl(currentUrl)) {
-        this.attachNetworkObserver(this.page);
-        return this.page;
+        this.attachNetworkObserver(this.cdpPage);
+        return this.cdpPage;
       }
     }
 
-    // If Chrome was just launched, give its startup tab a brief moment to appear and start navigating
+    // If browser was just launched, give its startup tab a brief moment to appear and start navigating
     if (!wasReachable) {
       const waitDeadline = Date.now() + 5000;
       while (Date.now() < waitDeadline) {
@@ -512,14 +719,14 @@ export class FlowBrowserManager {
 
     const flowTab = pages.find((p) => isFlowUrl(p.url()));
     if (flowTab) {
-      this.page = flowTab;
+      this.cdpPage = flowTab;
       this.attachNetworkObserver(flowTab);
       return flowTab;
     }
 
     const authTab = pages.find((p) => isGoogleAuthUrl(p.url()));
     if (authTab) {
-      this.page = authTab;
+      this.cdpPage = authTab;
       this.attachNetworkObserver(authTab);
       return authTab;
     }
@@ -528,7 +735,7 @@ export class FlowBrowserManager {
       pages.find((p) => !p.url().startsWith("devtools://") && !p.url().startsWith("chrome-extension://")) ||
       (await context.newPage());
 
-    this.page = usableTab;
+    this.cdpPage = usableTab;
     this.attachNetworkObserver(usableTab);
 
     if (navigate && !isFlowUrl(usableTab.url()) && !isGoogleAuthUrl(usableTab.url())) {
@@ -538,7 +745,17 @@ export class FlowBrowserManager {
     return usableTab;
   }
 
-  async dismissOverlays(page: Page): Promise<void> {
+  async getFlowPage(options: { autoLaunch?: boolean; navigate?: boolean } = {}): Promise<FlowPage> {
+    const autoLaunch = options.autoLaunch ?? true;
+    const navigate = options.navigate ?? true;
+
+    if (this.activeBackend === "ego") {
+      return this.getEgoFlowPage({ autoLaunch, navigate });
+    }
+    return (await this.getCdpFlowPage({ autoLaunch, navigate })) as unknown as FlowPage;
+  }
+
+  async dismissOverlays(page: FlowPage): Promise<void> {
     const hasBlockingOverlay = async (): Promise<boolean> =>
       page
         .evaluate(() => {
@@ -574,10 +791,29 @@ export class FlowBrowserManager {
     }
   }
 
-  async inspectHealth(page?: Page): Promise<PageHealth> {
+  private async maybeAutoHandOff(health: PageHealth): Promise<PageHealth> {
+    if (
+      this.activeBackend === "ego" &&
+      this.config.egoAutoHandOff &&
+      (health.state === "needs_login" || health.state === "needs_human_verification")
+    ) {
+      const handedOff = await this.handOffEgoControl();
+      if (handedOff) {
+        return {
+          ...health,
+          handedOff: true,
+          reason: `${health.reason || ""} Control of Ego TaskSpace "${this.runtimeSpaceName}" has been handed off to you; call flow_connect or flow_status once finished.`.trim(),
+        };
+      }
+    }
+    return health;
+  }
+
+  async inspectHealth(page?: FlowPage): Promise<PageHealth> {
     const target = page || (await this.getFlowPage({ autoLaunch: false, navigate: false }));
-    const url = target.url();
+    const url = await this.getPageUrl(target);
     const title = await target.title().catch(() => "");
+    const windowLabel = this.activeBackend === "ego" ? `Ego browser (TaskSpace "${this.runtimeSpaceName}")` : "visible browser window";
 
     if (!url || url === "about:blank") {
       return {
@@ -590,14 +826,13 @@ export class FlowBrowserManager {
     }
 
     if (isGoogleAuthUrl(url)) {
-      return {
+      return this.maybeAutoHandOff({
         state: "needs_login",
         loggedIn: false,
         url,
         title,
-        reason:
-          "Browser is currently on a Google sign-in/consent page. Please finish signing in inside the visible Chrome window.",
-      };
+        reason: `Browser is currently on a Google sign-in/consent page. Please finish signing in inside the ${windowLabel}.`,
+      });
     }
 
     // Detect visible CAPTCHA / human verification challenges (never attempt to bypass or solve)
@@ -627,13 +862,13 @@ export class FlowBrowserManager {
       .catch(() => ({ gated: false, reason: "" }));
 
     if (gateCheck.gated) {
-      return {
+      return this.maybeAutoHandOff({
         state: "needs_human_verification",
         loggedIn: false,
         url,
         title,
-        reason: `${gateCheck.reason} Please complete it manually in the visible Chrome window and retry.`,
-      };
+        reason: `${gateCheck.reason} Please complete it manually in the ${windowLabel} and retry.`,
+      });
     }
 
     if (!isFlowUrl(url)) {
@@ -648,14 +883,13 @@ export class FlowBrowserManager {
 
     const parsedUrl = new URL(url);
     if (parsedUrl.pathname.startsWith("/about")) {
-      return {
+      return this.maybeAutoHandOff({
         state: "needs_login",
         loggedIn: false,
         url,
         title,
-        reason:
-          "Google Flow landing/sign-in page (/about) is open. Please click 'Create with Google Flow' / '使用 Google Flow 创建' and sign in inside the visible Chrome window.",
-      };
+        reason: `Google Flow landing/sign-in page (/about) is open. Please click 'Create with Google Flow' / '使用 Google Flow 创建' and sign in inside the ${windowLabel}.`,
+      });
     }
 
     const uiSignals = await target
@@ -664,7 +898,7 @@ export class FlowBrowserManager {
         const accountLabel = acctLink?.getAttribute("aria-label")?.replace(/\s+/g, " ").trim() || undefined;
         const hasProjectApp = Boolean(
           document.querySelector(
-            "flow-project-shell, flow-base-prompt-box, a.project-thumbnail-container, button.new-project-button",
+            "flow-project-shell, flow-base-prompt-box, a.project-thumbnail-container, button.new-project-button, button.projects-grid-new-project-button, button.home-tab-pill",
           ),
         );
         const visibleButtons = Array.from(document.querySelectorAll("button, a")).filter((el) => {
@@ -698,6 +932,7 @@ export class FlowBrowserManager {
     }
 
     if (uiSignals.accountLabel || uiSignals.hasProjectApp) {
+      await this.syncNetworkObservations(target);
       return {
         state: "ready",
         loggedIn: true,
@@ -708,14 +943,13 @@ export class FlowBrowserManager {
     }
 
     if (uiSignals.hasSignInCta) {
-      return {
+      return this.maybeAutoHandOff({
         state: "needs_login",
         loggedIn: false,
         url,
         title,
-        reason:
-          "Google Flow sign-in screen is open. Please sign in inside the visible Chrome window.",
-      };
+        reason: `Google Flow sign-in screen is open. Please sign in inside the ${windowLabel}.`,
+      });
     }
 
     return {
@@ -727,7 +961,7 @@ export class FlowBrowserManager {
     };
   }
 
-  async waitForSettledHealth(page?: Page, timeoutMs = 25_000): Promise<PageHealth> {
+  async waitForSettledHealth(page?: FlowPage, timeoutMs = 25_000): Promise<PageHealth> {
     const target = page || (await this.getFlowPage({ autoLaunch: false, navigate: false }));
     const deadline = Date.now() + timeoutMs;
     let lastHealth = await this.inspectHealth(target);
@@ -740,7 +974,7 @@ export class FlowBrowserManager {
     return lastHealth;
   }
 
-  async assertReady(page: Page, timeoutMs = 25_000): Promise<PageHealth> {
+  async assertReady(page: FlowPage, timeoutMs = 25_000): Promise<PageHealth> {
     const health = await this.waitForSettledHealth(page, timeoutMs);
     if (health.state !== "ready") {
       throw new Error(`[${health.state}] ${health.reason || "Google Flow is not ready."} (URL: ${health.url})`);
@@ -756,9 +990,14 @@ export class FlowBrowserManager {
       path.join(this.config.debugDir, `flow-${new Date().toISOString().replace(/[:.]/g, "-")}.png`);
     ensureDir(path.dirname(outPath));
 
+    if (page instanceof EgoPage) {
+      return page.screenshot(outPath, fullPage);
+    }
+
+    const pwPage = page as unknown as Page;
     if (!fullPage) {
       try {
-        const cdp = await page.context().newCDPSession(page);
+        const cdp = await pwPage.context().newCDPSession(pwPage);
         try {
           const timer = new Promise<never>((_, rej) =>
             setTimeout(() => rej(new Error("CDP screenshot timeout")), 8000).unref(),
@@ -777,14 +1016,55 @@ export class FlowBrowserManager {
       }
     }
 
-    await page.screenshot({ path: outPath, fullPage, animations: "disabled", timeout: 15_000 });
+    await pwPage.screenshot({ path: outPath, fullPage, animations: "disabled", timeout: 15_000 });
     return outPath;
+  }
+
+  private async downloadViaEgo(
+    triggerDownload: () => Promise<void>,
+    options: { outputPath?: string; outputDir?: string; timeoutMs?: number },
+  ): Promise<CdpDownloadResult> {
+    const page = this.egoPage || (await this.getEgoFlowPage({ autoLaunch: false, navigate: false }));
+    const bridge = this.getOrCreateEgoBridge();
+    const timeoutMs = options.timeoutMs ?? 120_000;
+    const targetDir = ensureDir(
+      options.outputPath
+        ? path.dirname(path.resolve(options.outputPath))
+        : path.resolve(options.outputDir || this.config.downloadDir),
+    );
+
+    const armed = await bridge.call<{ id: string }>(
+      "download.arm",
+      { pageLabel: page.label, timeout: timeoutMs },
+      { autoLaunch: false },
+    );
+
+    try {
+      await triggerDownload();
+    } catch (err) {
+      await bridge.call("download.cancel", { id: armed.id }, { autoLaunch: false }).catch(() => {});
+      throw err;
+    }
+
+    return bridge.call<CdpDownloadResult>(
+      "download.complete",
+      {
+        id: armed.id,
+        outputPath: options.outputPath ? path.resolve(options.outputPath) : undefined,
+        targetDir,
+      },
+      { autoLaunch: false, timeoutMs: timeoutMs + 15_000 },
+    );
   }
 
   async downloadViaCdp(
     triggerDownload: () => Promise<void>,
     options: { outputPath?: string; outputDir?: string; timeoutMs?: number } = {},
   ): Promise<CdpDownloadResult> {
+    if (this.activeBackend === "ego") {
+      return this.downloadViaEgo(triggerDownload, options);
+    }
+
     const browser = await this.connect(false);
     const timeoutMs = options.timeoutMs ?? 120_000;
     const targetDir = ensureDir(
@@ -875,6 +1155,14 @@ export class FlowBrowserManager {
     } finally {
       await browserCdp.detach().catch(() => {});
     }
+  }
+
+  /** Alias for downloadViaCdp that reflects dual Ego-native / CDP support */
+  async downloadMedia(
+    triggerDownload: () => Promise<void>,
+    options: { outputPath?: string; outputDir?: string; timeoutMs?: number } = {},
+  ): Promise<CdpDownloadResult> {
+    return this.downloadViaCdp(triggerDownload, options);
   }
 
   async writeJsonDebug(prefix: string, data: unknown): Promise<string> {

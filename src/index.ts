@@ -17,11 +17,12 @@ const server = new McpServer(
   },
   {
     instructions: [
-      "Google Flow MCP automates your local Chrome CDP session on https://flow.google.com/.",
+      "Google Flow MCP automates your local Ego browser (preferred, native TaskSpace integration) or fallback Chromium CDP session on https://flow.google.com/.",
+      "In Ego-native mode, Flow runs inside a dedicated Ego TaskSpace (default 'Google Flow') sharing your Ego profile, and automatically hands off control to the user when login or human verification is required.",
       "Recommended non-blocking generation workflow (avoids MCP tool timeouts, avoids holding the shared browser lock, and wakes the agent immediately when images/videos finish and download instead of guessing a fixed timer):",
       "1. Call flow_generate_image or flow_generate_video with waitForCompletion=false (and set outputDir / autoDownload=true / downloadQuality as needed).",
       "2. The tool returns jobId, jobFile, and watchCommand.",
-      "3. Run watchCommand as a background shell task (e.g. WaitMsBeforeAsync=500) and wait for task completion. watch-job polls Flow without hogging the lock, downloads finished outputs via CDP immediately, prints the final JSON result (with exact file paths), and exits.",
+      "3. Run watchCommand as a background shell task (e.g. WaitMsBeforeAsync=500) and wait for task completion. watch-job polls Flow without hogging the lock, downloads finished outputs immediately, prints the final JSON result (with exact file paths), and exits.",
     ].join("\n"),
   },
 );
@@ -52,13 +53,13 @@ function errorResult(err: unknown) {
 
 server.tool(
   "flow_connect",
-  "Launch (if needed) or attach to the dedicated local Chrome CDP browser running Google Flow, wait for SPA hydration, and return connection & verified login status.",
+  "Connect to (or launch) your local Ego browser TaskSpace (preferred) or fallback Chromium CDP browser running Google Flow, wait for SPA hydration, and return connection, browser backend, and verified login status.",
   {
     launch: z
       .boolean()
       .optional()
       .default(true)
-      .describe("Launch visible Chrome with the dedicated Flow profile if CDP is not yet running."),
+      .describe("Create the dedicated Ego TaskSpace / launch Ego (or fallback CDP browser) if not yet running."),
     navigate: z
       .boolean()
       .optional()
@@ -72,10 +73,24 @@ server.tool(
       .optional()
       .default(25)
       .describe("Seconds to wait for Flow page hydration before reporting login/ready status."),
+    backend: z
+      .enum(["auto", "ego", "cdp"])
+      .optional()
+      .describe("Optional backend override: 'ego' (Ego native TaskSpace, default when installed), 'cdp' (Chromium CDP, preferring ego.exe -> Chrome -> Edge), or 'auto'."),
+    spaceName: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Optional Ego TaskSpace name to create or reuse (defaults to FLOW_EGO_SPACE or 'Google Flow')."),
+    profile: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Optional Ego browser profile ID or display name (e.g. 'Profile 2' or 'Work') used when creating the TaskSpace."),
   },
-  async ({ launch, navigate, waitTimeoutSeconds }) => {
+  async ({ launch, navigate, waitTimeoutSeconds, backend, spaceName, profile }) => {
     try {
-      const status = await flow.connect({ launch, navigate, waitTimeoutSeconds });
+      const status = await flow.connect({ launch, navigate, waitTimeoutSeconds, backend, spaceName, profile });
       return jsonText(status);
     } catch (err) {
       return errorResult(err);
@@ -527,7 +542,7 @@ server.tool(
 
 server.tool(
   "flow_screenshot",
-  "Capture a fast CDP screenshot of the current Google Flow browser tab for debugging or visual verification.",
+  "Capture a fast screenshot of the current Google Flow browser tab (via Ego native screenshot or CDP) for debugging or visual verification.",
   {
     outputPath: z.string().optional().describe("Optional destination PNG path."),
     fullPage: z.boolean().optional().default(false).describe("Capture full scrollable page instead of viewport."),
@@ -559,8 +574,12 @@ server.tool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  const backendSummary =
+    config.resolvedBackend === "ego"
+      ? `backend=ego, space="${config.egoSpaceName}", profile=${config.egoProfile || "default"}, egoBrowser=${config.egoBrowserPath}`
+      : `backend=cdp, browser=${config.browserPath}, cdp=${config.cdpUrl}, proxy=${config.proxyServer || "none"}`;
   console.error(
-    `[google-flow-mcp] started (cdp=${config.cdpUrl}, proxy=${config.proxyServer || "none"}, flowUrl=${config.flowUrl}, sharedLock=${config.sharedLockEnabled ? config.sharedLockPath : "off"})`,
+    `[google-flow-mcp] started (${backendSummary}, flowUrl=${config.flowUrl}, sharedLock=${config.sharedLockEnabled ? config.sharedLockPath : "off"})`,
   );
 }
 

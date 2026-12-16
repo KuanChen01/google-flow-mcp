@@ -75,8 +75,19 @@ async function main() {
     };
   });
 
-  const dumpPath = await manager.writeJsonDebug("dom-inspect", { health, domSummary });
-  console.log(JSON.stringify({ health, screenshotPath, dumpPath, interactiveCount: domSummary.interactiveCount }, null, 2));
+  const dumpPath = await manager.writeJsonDebug("dom-inspect", {
+    runtime: manager.getRuntimeInfo(),
+    health,
+    domSummary,
+  });
+  console.log(
+    JSON.stringify(
+      { runtime: manager.getRuntimeInfo(), health, screenshotPath, dumpPath, interactiveCount: domSummary.interactiveCount },
+      null,
+      2,
+    ),
+  );
+  await manager.close().catch(() => {});
   process.exit(0);
 }
 

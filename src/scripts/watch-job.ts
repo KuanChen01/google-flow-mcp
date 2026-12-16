@@ -169,6 +169,12 @@ function exitWithJson(payload: unknown, exitCode: number): never {
 
 function mergeConfigWithJob(base: FlowConfig, job?: FlowJobSnapshot): FlowConfig {
   if (!job?.connection) return base;
+  const hasExplicitBackendEnv = Boolean(process.env.FLOW_BROWSER_BACKEND || process.env.FLOW_BACKEND);
+  const resolvedBackend = hasExplicitBackendEnv ? base.resolvedBackend : job.connection.backend || base.resolvedBackend;
+  const egoSpaceName = process.env.FLOW_EGO_SPACE || job.connection.egoSpaceName || base.egoSpaceName;
+  const egoProfile = process.env.FLOW_EGO_PROFILE || job.connection.egoProfile || base.egoProfile;
+  const egoServerName = process.env.FLOW_EGO_SERVER_NAME || job.connection.egoServerName || base.egoServerName;
+  const egoBrowserPath = process.env.FLOW_EGO_BROWSER_PATH || job.connection.egoBrowserPath || base.egoBrowserPath;
   const cdpHost = process.env.FLOW_CDP_HOST || job.connection.cdpHost || base.cdpHost;
   const cdpPort = process.env.FLOW_CDP_PORT ? base.cdpPort : job.connection.cdpPort || base.cdpPort;
   const downloadDir = process.env.FLOW_DOWNLOAD_DIR || job.connection.downloadDir || base.downloadDir;
@@ -178,6 +184,11 @@ function mergeConfigWithJob(base: FlowConfig, job?: FlowJobSnapshot): FlowConfig
 
   return {
     ...base,
+    resolvedBackend,
+    egoSpaceName,
+    egoProfile,
+    egoServerName,
+    egoBrowserPath,
     cdpHost,
     cdpPort,
     cdpUrl: `http://${cdpHost}:${cdpPort}`,
@@ -290,6 +301,7 @@ async function main() {
     }
 
     const ok = result.completed && !result.timedOut && result.downloadErrors.length === 0;
+    await browserManager.close().catch(() => {});
     exitWithJson(finalPayload, ok ? 0 : 1);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -299,6 +311,7 @@ async function main() {
       job.error = message;
       persistJobSnapshot(jobFile, job);
     }
+    await browserManager.close().catch(() => {});
     exitWithJson(
       {
         jobId: job?.jobId,

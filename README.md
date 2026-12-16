@@ -2,14 +2,14 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Use an MCP client to manage [Google Flow](https://flow.google.com/) projects, generate images and videos, and download the results. This unofficial **stdio** server uses Playwright and the Chrome DevTools Protocol (CDP) to control a visible browser on your computer. It uses your signed-in Flow account and requires no API key.
+Use an MCP client to manage [Google Flow](https://flow.google.com/) projects, generate images and videos, and download the results. This unofficial **stdio** server is designed **Ego-first**: when [ego lite](https://lite.ego.app/) (`ego-browser`) is installed, it connects natively to a dedicated Ego TaskSpace sharing your Ego profile, and falls back to Playwright + Chrome DevTools Protocol (CDP) prioritizing `ego.exe` -> Chrome -> Edge. It uses your signed-in Flow account and requires no API key.
 
 > [!IMPORTANT]
 > Generation can spend your Flow credits. Start with `dryRun: true`. Only connect trusted clients. The tools can upload local files, write downloads and permanently delete projects.
 
 ## Quick start
 
-You need Node.js with npm (Node 22 or 24 recommended), a local installation of Chrome, a graphical desktop and a Google account with Flow access. The server uses `playwright-core` and looks for an installed browser at startup.
+You need Node.js with npm (Node 22 or 24 recommended), a local installation of **ego lite** (recommended) or Chrome/Edge, a graphical desktop, and a Google account with Flow access. At startup the server automatically prioritizes **Ego native mode** (`ego-browser` TaskSpace), falling back to CDP (`ego.exe` -> Chrome -> Edge) when `ego-browser` is not installed.
 
 ### 1. Build from the repository root
 
@@ -44,7 +44,7 @@ Ask the client to run this first, without submitting a generation request.
 
 > Call `flow_connect`, then `flow_status`. If the account is ready, list my projects with `flow_list_projects` and show their titles and IDs.
 
-`flow_connect` attaches to the configured CDP port or opens Chrome with a separate profile. If `health.state` is `needs_login` or `needs_human_verification`, complete sign-in or verification in that window. Run `flow_status` again and look for `health.state` equal to `ready`.
+`flow_connect` connects to your running **ego lite** browser in a dedicated TaskSpace (default `"Google Flow"`, reusing your Ego profile — optionally pass `profile`, `spaceName`, or `backend`) or falls back to attaching/launching a CDP browser (`ego.exe` -> Chrome -> Edge). If `health.state` is `needs_login` or `needs_human_verification`, Ego mode automatically hands off TaskSpace control to you (`handOff`); complete sign-in or verification in that window, then run `flow_status` or `flow_connect` again and look for `health.state` equal to `ready`.
 
 ## Preview, generate and download
 
@@ -111,18 +111,25 @@ Set environment variables in the server process or add an `env` object next to `
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `FLOW_CHROME_PATH` | Auto-detected | Path to the browser executable |
-| `FLOW_CDP_HOST` | `127.0.0.1` | Browser debugging host |
-| `FLOW_CDP_PORT` | `9333` | Dedicated debugging port |
+| `FLOW_BROWSER_BACKEND` | `auto` | Backend selection: `auto` (Ego native first, CDP fallback), `ego`, or `cdp` |
+| `FLOW_EGO_SPACE` | `Google Flow` | Dedicated Ego TaskSpace name in Ego native mode |
+| `FLOW_EGO_PROFILE` | Ego default | Optional Ego profile ID (e.g. `Profile 2`) or display name when creating the TaskSpace |
+| `FLOW_EGO_BROWSER_PATH` | Auto-detected | Path to `ego-browser` CLI executable |
+| `FLOW_EGO_APP_PATH` | Auto-detected | Path to `ego` / `ego.exe` app executable for auto-launch |
+| `FLOW_EGO_SERVER_NAME` | Unset | Optional `--ego-server-name` for multi-instance Ego setups |
+| `FLOW_EGO_AUTO_HANDOFF` | `true` | Automatically call `task.handOff()` on login or human verification gates |
+| `FLOW_BROWSER_PATH` / `FLOW_CHROME_PATH` | Auto-detected (`ego.exe` -> Chrome -> Edge) | Browser executable path for CDP fallback and headless tests |
+| `FLOW_CDP_HOST` | `127.0.0.1` | CDP browser debugging host |
+| `FLOW_CDP_PORT` | `9333` | Dedicated CDP debugging port |
 | `FLOW_URL` | `https://flow.google.com/` | Initial page |
-| `FLOW_PROXY_SERVER` | Unset | Optional Chrome proxy, e.g. `http://127.0.0.1:10808` |
+| `FLOW_PROXY_SERVER` | Unset | Optional proxy for CDP mode, e.g. `http://127.0.0.1:10808` |
 | `FLOW_DATA_DIR` | See above | Base for the default paths below |
-| `FLOW_PROFILE_DIR` | `<base>/chrome-profile` | Persistent browser profile |
+| `FLOW_PROFILE_DIR` | `<base>/chrome-profile` | Persistent browser profile for CDP mode |
 | `FLOW_DOWNLOAD_DIR` | `<base>/downloads` | Saved media |
 | `FLOW_DEBUG_DIR` | `<base>/debug` | Screenshots and DOM dumps |
 | `FLOW_JOBS_DIR` | `<base>/jobs` | Job snapshots |
 | `FLOW_SHARED_LOCK` | `true` | Serialize access to the tab across processes |
-| `FLOW_SHARED_LOCK_PATH` | `<base>/flow-cdp-<port>.lock` | Lock file |
+| `FLOW_SHARED_LOCK_PATH` | `<base>/flow-ego-<space>.lock` or `flow-cdp-<port>.lock` | Lock file |
 | `FLOW_SHARED_LOCK_TIMEOUT_MS` | `180000` | Maximum lock wait in milliseconds |
 | `FLOW_FAST_MINIMIZED_CONTROLS` | `true` | Speed up selected controls in minimized windows |
 
@@ -130,7 +137,7 @@ Keep CDP on loopback and use a dedicated profile and port. Keep the data directo
 
 ## Troubleshooting
 
-- **Browser fails to start** — Set `FLOW_CHROME_PATH` to an existing executable. Run `npm run launch-chrome` with the same environment as the MCP server to check the connection. Proxy and profile changes require a fresh browser launch.
+- **Browser fails to start** — For Ego native mode, ensure `ego lite` onboarding is finished and run `npm run launch-ego` (or set `FLOW_EGO_BROWSER_PATH`). For CDP fallback mode, set `FLOW_BROWSER_BACKEND=cdp` and optionally `FLOW_BROWSER_PATH` / `FLOW_CHROME_PATH`, then run `npm run launch-browser`. Proxy and CDP profile changes require a fresh CDP browser launch.
 - **Wrong account** — Switch in the connected Flow tab and verify with `flow_status`. Navigation follows the tab's `/u/<number>/` path. If a saved job reports an account switch, switch back and rerun its watcher.
 - **Slow or missing controls** — Restore a minimized window and check the visible UI. Flow layout or language changes can break selectors. Run `npm run inspect` with the browser connected to save a screenshot and DOM summary.
 

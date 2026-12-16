@@ -2,9 +2,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Locator, Page } from "playwright-core";
-import { extractAsbToken, type CdpDownloadResult, type FlowBrowserManager, type PageHealth } from "./browser.js";
-import { ensureDir } from "./config.js";
+import {
+  extractAsbToken,
+  type CdpDownloadResult,
+  type EgoRuntimeDetails,
+  type FlowBrowserManager,
+  type PageHealth,
+} from "./browser.js";
+import { ensureDir, type BrowserBackend, type ResolvedBackend } from "./config.js";
+import type { FlowLocator as Locator, FlowPage as Page } from "./page-types.js";
 
 export interface FlowProject {
   id: string;
@@ -24,8 +30,11 @@ export interface FlowCreditsInfo {
 export interface FlowStatus {
   connected: boolean;
   loggedIn: boolean;
+  backend: ResolvedBackend;
+  browserName: string;
   account?: string;
-  cdpUrl: string;
+  ego?: EgoRuntimeDetails;
+  cdpUrl?: string;
   proxyServer?: string;
   sharedLockEnabled?: boolean;
   sharedLockPath?: string;
@@ -154,6 +163,11 @@ export interface FlowJobSnapshot {
   downloadQuality: DownloadQuality;
   baseline: AssetBaselineSnapshot;
   connection: {
+    backend?: ResolvedBackend;
+    egoSpaceName?: string;
+    egoProfile?: string;
+    egoServerName?: string;
+    egoBrowserPath?: string;
     cdpHost: string;
     cdpPort: number;
     downloadDir: string;
@@ -257,7 +271,7 @@ function assertSameFlowAccount(startUrl: string, currentUrl: string): void {
   const expected = flowAccountPath(startUrl) || "/u/0";
   const actual = flowAccountPath(currentUrl) || "/u/0";
   if (expected !== actual) {
-    throw new Error(`Google Flow switched accounts from ${expected} to ${actual}. Select the intended account in Chrome and retry.`);
+    throw new Error(`Google Flow switched accounts from ${expected} to ${actual}. Select the intended account in the browser and retry.`);
   }
 }
 
@@ -343,7 +357,7 @@ function buildWatchNextAction(params: {
   const plural = params.expectedType === "video" ? "videos" : "images";
   if (params.autoDownload) {
     const dest = params.outputDir || params.defaultDownloadDir;
-    return `REQUIRED: Do NOT call schedule/timer to blindly wait. Immediately invoke run_command with CommandLine set to watchCommand (WaitMsBeforeAsync=500, NotificationTimeoutSeconds=${notifySec}) and end your turn. watch-job polls Google Flow every 3s without holding the browser lock, automatically downloads all finished ${plural} to "${dest}" via CDP, prints the final JSON (with exact local file paths), and exits immediately to wake you up.`;
+    return `REQUIRED: Do NOT call schedule/timer to blindly wait. Immediately invoke run_command with CommandLine set to watchCommand (WaitMsBeforeAsync=500, NotificationTimeoutSeconds=${notifySec}) and end your turn. watch-job polls Google Flow every 3s without holding the browser lock, automatically downloads all finished ${plural} to "${dest}", prints the final JSON (with exact local file paths), and exits immediately to wake you up.`;
   }
   return `REQUIRED: Do NOT call schedule/timer to blindly wait. Immediately invoke run_command with CommandLine set to watchCommand (WaitMsBeforeAsync=500, NotificationTimeoutSeconds=${notifySec}) and end your turn — or append --output-dir "<local_dir>" to watchCommand to also auto-download finished ${plural} before wakeup. watch-job polls Google Flow every 3s without holding the browser lock, prints the final JSON as soon as generation completes, and exits immediately to wake you up.`;
 }
@@ -351,8 +365,24 @@ function buildWatchNextAction(params: {
 export class FlowClient {
   constructor(public readonly browser: FlowBrowserManager) {}
 
-  async connect(options: { launch?: boolean; navigate?: boolean; waitTimeoutSeconds?: number } = {}): Promise<FlowStatus> {
+  async connect(
+    options: {
+      launch?: boolean;
+      navigate?: boolean;
+      waitTimeoutSeconds?: number;
+      backend?: BrowserBackend;
+      spaceName?: string;
+      profile?: string;
+    } = {},
+  ): Promise<FlowStatus> {
     return this.browser.withLock(async () => {
+      if (options.backend !== undefined || options.spaceName !== undefined || options.profile !== undefined) {
+        this.browser.configureSession({
+          backend: options.backend,
+          spaceName: options.spaceName,
+          profile: options.profile,
+        });
+      }
       const page = await this.browser.getFlowPage({
         autoLaunch: options.launch ?? true,
         navigate: options.navigate ?? true,
@@ -414,12 +444,16 @@ export class FlowClient {
       credits = await this.readCreditsInternal(page).catch(() => undefined);
     }
 
+    const runtime = this.browser.getRuntimeInfo();
     return {
       connected: true,
       loggedIn: health.loggedIn,
+      backend: runtime.backend,
+      browserName: runtime.browserName,
       account: health.accountLabel,
-      cdpUrl: this.browser.config.cdpUrl,
-      proxyServer: this.browser.config.proxyServer,
+      ego: runtime.ego,
+      cdpUrl: runtime.cdpUrl,
+      proxyServer: runtime.backend === "cdp" ? this.browser.config.proxyServer : undefined,
       sharedLockEnabled: this.browser.config.sharedLockEnabled,
       sharedLockPath: this.browser.config.sharedLockEnabled ? this.browser.config.sharedLockPath : undefined,
       health,
@@ -496,12 +530,42 @@ export class FlowClient {
       }
     }
     await page
-      .locator("button.new-project-button:visible, a.project-thumbnail-container:visible")
+      .locator(
+        'button.new-project-button:visible, button.projects-grid-new-project-button:visible, a.project-thumbnail-container:visible, button[role="tab"].home-tab-pill:visible',
+      )
       .first()
       .waitFor({ state: "visible", timeout: 20_000 })
       .catch(() => {});
+
+    // Dismiss optional new-homepage walkthrough popover if present
+    const skipWalkthrough = page
+      .locator("button.walkthrough-action-button")
+      .filter({ hasText: /^Skip$|^跳过$/i })
+      .first();
+    if (await skipWalkthrough.isVisible().catch(() => false)) {
+      await skipWalkthrough.click().catch(() => {});
+      await page.waitForTimeout(250);
+    }
+
+    // New Flow homepage defaults to the "Quick Flows" tab; switch to the "Projects" tab when present
+    const projectsTab = page
+      .locator('button[role="tab"].home-tab-pill')
+      .filter({ hasText: /grid_view|项目|Projects/i })
+      .first();
+    if (await projectsTab.isVisible().catch(() => false)) {
+      const selected = await projectsTab.getAttribute("aria-selected").catch(() => null);
+      if (selected !== "true") {
+        await projectsTab.click().catch(() => {});
+        await page
+          .locator("button.new-project-button:visible, button.projects-grid-new-project-button:visible, a.project-thumbnail-container:visible")
+          .first()
+          .waitFor({ state: "visible", timeout: 10_000 })
+          .catch(() => {});
+      }
+    }
+
     if (waitForProjects) {
-      // button.new-project-button renders before the project list RPC completes; wait for project cards to hydrate too
+      // New-project button renders before the project list RPC completes; wait for project cards to hydrate too
       await page
         .locator("a.project-thumbnail-container:visible")
         .first()
@@ -649,7 +713,7 @@ export class FlowClient {
       await this.navigateToHomeInternal(page, { waitForProjects: false });
 
       const homeUrl = page.url();
-      const newBtn = page.locator("button.new-project-button").first();
+      const newBtn = page.locator("button.new-project-button, button.projects-grid-new-project-button").first();
       await newBtn.waitFor({ state: "visible", timeout: 15_000 });
       assertSameFlowAccount(homeUrl, page.url());
       await newBtn.click();
@@ -1112,6 +1176,7 @@ export class FlowClient {
       });
     });
 
+    await this.browser.syncNetworkObservations(page);
     return rawAssets.map((a) => ({
       ...a,
       mediaId: a.mediaId || this.browser.getCachedMediaId(a.thumbnailUrl),
@@ -2091,13 +2156,21 @@ export class FlowClient {
       outputDir: params.outputDir ? path.resolve(params.outputDir) : undefined,
       downloadQuality: params.downloadQuality,
       baseline: buildAssetBaseline(params.beforeAssets, params.expectedType),
-      connection: {
-        cdpHost: this.browser.config.cdpHost,
-        cdpPort: this.browser.config.cdpPort,
-        downloadDir: this.browser.config.downloadDir,
-        sharedLockEnabled: this.browser.config.sharedLockEnabled,
-        sharedLockPath: this.browser.config.sharedLockPath,
-      },
+      connection: (() => {
+        const runtime = this.browser.getRuntimeInfo();
+        return {
+          backend: runtime.backend,
+          egoSpaceName: runtime.ego?.spaceName,
+          egoProfile: runtime.ego?.profileId || this.browser.config.egoProfile,
+          egoServerName: this.browser.config.egoServerName,
+          egoBrowserPath: this.browser.config.egoBrowserPath,
+          cdpHost: this.browser.config.cdpHost,
+          cdpPort: this.browser.config.cdpPort,
+          downloadDir: this.browser.config.downloadDir,
+          sharedLockEnabled: this.browser.config.sharedLockEnabled,
+          sharedLockPath: this.browser.config.sharedLockPath,
+        };
+      })(),
       estimatedCredits: params.estimatedCredits,
       estimatedCreditsText: params.estimatedCreditsText,
       composerSummary: params.composerSummary,
@@ -3079,7 +3152,7 @@ export class FlowClient {
       const screenshotPath = await this.browser.captureScreenshot(options.outputPath, options.fullPage ?? false);
       return {
         screenshotPath,
-        url: page.url(),
+        url: await this.browser.getPageUrl(page),
         title: await page.title().catch(() => ""),
       };
     });

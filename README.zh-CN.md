@@ -2,14 +2,14 @@
 
 [English](README.md) · 简体中文
 
-通过 MCP 客户端管理 [Google Flow](https://flow.google.com/) 项目、生成图片和视频，并把结果下载到本机。这是一个非官方的本地 **stdio** 服务，通过 Playwright 和 Chrome DevTools Protocol（CDP）操作可见的浏览器窗口，使用你已登录的 Flow 账号，无需 API 密钥。
+通过 MCP 客户端管理 [Google Flow](https://flow.google.com/) 项目、生成图片和视频，并把结果下载到本机。这是一个非官方的本地 **stdio** 服务，整体架构**优先适配 [ego lite](https://lite.ego.app/) 浏览器**：检测到 `ego-browser` 时默认以 Ego 原生 TaskSpace 模式接入（复用已导入/已登录的 Ego 配置、原生下载/上传/人机交接）；未安装 Ego 时自动回退到 Playwright + CDP 模式（可执行文件同样按 `ego.exe` -> Chrome -> Edge 优先）。无需 API 密钥。
 
 > [!IMPORTANT]
 > 正式生成可能消耗账号点数，建议先用 `dryRun: true` 预览。工具可以上传本地文件、写入下载目录和永久删除项目，请只接入可信的客户端。
 
 ## 快速开始
 
-准备好 Node.js 和 npm（推荐 Node.js 22 或 24）、本机安装的 Chrome、图形桌面环境，以及能访问 Flow 的 Google 账号。项目使用 `playwright-core`，启动时会查找本机已有的浏览器。
+准备好 Node.js 和 npm（推荐 Node.js 22 或 24）、本机安装的 **ego lite**（推荐，优先自动适配）或 Chrome/Edge、图形桌面环境，以及能访问 Flow 的 Google 账号。启动时优先使用 Ego 原生模式（`ego-browser` TaskSpace），若未检测到 `ego-browser` 则自动回退到 CDP 模式（优先 `ego.exe` -> Chrome -> Edge）。
 
 ### 1. 在仓库根目录构建
 
@@ -44,7 +44,7 @@ node -p "require('node:path').resolve('dist/index.js')"
 
 > 调用 `flow_connect`，再用 `flow_status` 检查登录状态。如果账号已就绪，用 `flow_list_projects` 列出项目名称和 ID。暂时不要提交生成任务。
 
-`flow_connect` 会连接指定的 CDP 端口，或使用独立的用户数据目录启动 Chrome。若 `health.state` 为 `needs_login` 或 `needs_human_verification`，请在弹出的窗口里完成登录或验证。再次调用 `flow_status`，确认 `health.state` 为 `ready`。
+`flow_connect` 会优先在运行中的 **ego lite** 里创建/复用专用 TaskSpace（默认 `"Google Flow"`，直接复用 Ego 的默认配置，也支持传入 `profile`、`spaceName` 或 `backend`），或在回退模式下连接/启动 CDP 浏览器（`ego.exe` -> Chrome -> Edge）。若 `health.state` 为 `needs_login` 或 `needs_human_verification`，Ego 原生模式会自动调用 `handOff` 将任务空间控制权交还给用户；在窗口里完成登录或验证后，再次调用 `flow_status` 或 `flow_connect` 确认 `health.state` 为 `ready`。
 
 ## 从预览到下载
 
@@ -111,18 +111,25 @@ node dist/scripts/watch-job.js --job "/absolute/path/to/job.json"
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `FLOW_CHROME_PATH` | 自动检测 | 浏览器可执行文件路径 |
-| `FLOW_CDP_HOST` | `127.0.0.1` | 浏览器调试地址 |
-| `FLOW_CDP_PORT` | `9333` | 专用调试端口 |
+| `FLOW_BROWSER_BACKEND` | `auto` | 后端选择：`auto`（优先 Ego 原生，缺失时回退 CDP）、`ego` 或 `cdp` |
+| `FLOW_EGO_SPACE` | `Google Flow` | Ego 原生模式下使用的专用 TaskSpace 名称 |
+| `FLOW_EGO_PROFILE` | Ego 默认配置 | 创建 TaskSpace 时使用的 Ego 配置文件 ID（如 `Profile 2`）或名称 |
+| `FLOW_EGO_BROWSER_PATH` | 自动检测 | `ego-browser` CLI 可执行文件路径 |
+| `FLOW_EGO_APP_PATH` | 自动检测 | 自动拉起 `ego lite` 时使用的 `ego.exe` / 应用路径 |
+| `FLOW_EGO_SERVER_NAME` | 未设置 | 多实例场景下的 `--ego-server-name` 参数 |
+| `FLOW_EGO_AUTO_HANDOFF` | `true` | 遇到登录或人机验证时自动 `task.handOff()` 移交控制权 |
+| `FLOW_BROWSER_PATH` / `FLOW_CHROME_PATH` | 自动检测（`ego.exe` -> Chrome -> Edge） | CDP 回退模式和无头测试使用的浏览器路径 |
+| `FLOW_CDP_HOST` | `127.0.0.1` | CDP 浏览器调试地址 |
+| `FLOW_CDP_PORT` | `9333` | CDP 专用调试端口 |
 | `FLOW_URL` | `https://flow.google.com/` | 启动页面 |
-| `FLOW_PROXY_SERVER` | 未设置 | 可选的 Chrome 代理，例如 `http://127.0.0.1:10808` |
+| `FLOW_PROXY_SERVER` | 未设置 | CDP 模式下可选的代理地址，例如 `http://127.0.0.1:10808` |
 | `FLOW_DATA_DIR` | 见上文 | 下列默认路径中的 `<base>` |
-| `FLOW_PROFILE_DIR` | `<base>/chrome-profile` | 持久化浏览器用户数据 |
+| `FLOW_PROFILE_DIR` | `<base>/chrome-profile` | CDP 模式持久化浏览器用户数据 |
 | `FLOW_DOWNLOAD_DIR` | `<base>/downloads` | 下载的媒体文件 |
 | `FLOW_DEBUG_DIR` | `<base>/debug` | 截图和 DOM 快照 |
 | `FLOW_JOBS_DIR` | `<base>/jobs` | 任务快照 |
 | `FLOW_SHARED_LOCK` | `true` | 多进程依次访问同一个标签页 |
-| `FLOW_SHARED_LOCK_PATH` | `<base>/flow-cdp-<port>.lock` | 共享锁文件路径 |
+| `FLOW_SHARED_LOCK_PATH` | `<base>/flow-ego-<space>.lock` 或 `flow-cdp-<port>.lock` | 共享锁文件路径 |
 | `FLOW_SHARED_LOCK_TIMEOUT_MS` | `180000` | 等待共享锁的最长时间，单位为毫秒 |
 | `FLOW_FAST_MINIMIZED_CONTROLS` | `true` | 加快窗口最小化时部分控件的操作 |
 
@@ -130,7 +137,7 @@ node dist/scripts/watch-job.js --job "/absolute/path/to/job.json"
 
 ## 常见问题
 
-- **浏览器无法启动**　将 `FLOW_CHROME_PATH` 设为有效的可执行文件路径。在与 MCP 服务相同的环境下运行 `npm run launch-chrome` 检查连接。更改代理或用户数据目录后，需要重新启动专用浏览器。
+- **浏览器无法启动**　Ego 原生模式下请确认已完成 `ego lite` 首次引导，并运行 `npm run launch-ego` 检查连接（或设置 `FLOW_EGO_BROWSER_PATH`）。如需使用 CDP 回退模式，可设 `FLOW_BROWSER_BACKEND=cdp`（必要时指定 `FLOW_BROWSER_PATH` / `FLOW_CHROME_PATH`）并运行 `npm run launch-browser`。更改 CDP 代理或用户数据目录后，需要重新启动对应浏览器。
 - **账号不对**　在已连接的 Flow 标签页内切换账号，用 `flow_status` 核对。导航会沿用标签页的 `/u/<数字>/` 路径。如果监听程序提示账号发生变化，切回原账号并重新执行原监听命令。
 - **操作慢或找不到控件**　先还原最小化的窗口并检查页面。Flow 的布局或语言变化可能影响定位。连接浏览器后运行 `npm run inspect` 可以保存截图和 DOM 摘要。
 
