@@ -14,6 +14,7 @@ export interface FlowConfig {
   egoProfile?: string;
   egoServerName?: string;
   egoAutoHandOff: boolean;
+  egoIdleReleaseMs: number;
   cdpHost: string;
   cdpPort: number;
   cdpUrl: string;
@@ -330,6 +331,18 @@ export function loadConfig(opts: DetectEnv = {}): FlowConfig {
   const egoProfile = env.FLOW_EGO_PROFILE?.trim() || undefined;
   const egoServerName = env.FLOW_EGO_SERVER_NAME?.trim() || undefined;
   const egoAutoHandOff = !/^(false|off|0|no)$/i.test(env.FLOW_EGO_AUTO_HANDOFF?.trim() ?? "");
+  const rawIdleRelease = env.FLOW_EGO_IDLE_RELEASE_SECONDS?.trim();
+  let egoIdleReleaseMs = 30_000;
+  if (rawIdleRelease !== undefined && rawIdleRelease !== "") {
+    if (/^(false|off|no)$/i.test(rawIdleRelease)) {
+      egoIdleReleaseMs = 0;
+    } else {
+      const parsedSeconds = Number.parseFloat(rawIdleRelease);
+      if (Number.isFinite(parsedSeconds)) {
+        egoIdleReleaseMs = parsedSeconds > 0 ? Math.round(parsedSeconds * 1000) : 0;
+      }
+    }
+  }
 
   const profileDir = env.FLOW_PROFILE_DIR || path.join(baseDataDir, "chrome-profile");
   const downloadDir = env.FLOW_DOWNLOAD_DIR || path.join(baseDataDir, "downloads");
@@ -358,6 +371,7 @@ export function loadConfig(opts: DetectEnv = {}): FlowConfig {
     egoProfile,
     egoServerName,
     egoAutoHandOff,
+    egoIdleReleaseMs,
     cdpHost,
     cdpPort,
     cdpUrl: `http://${cdpHost}:${cdpPort}`,

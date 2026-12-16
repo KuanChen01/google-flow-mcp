@@ -31,6 +31,16 @@ export interface EgoFlowTabResult {
   availableProfiles: EgoProfileInfo[];
 }
 
+export interface EgoFinishSpaceRpcResult {
+  finished: boolean;
+  spaceName?: string;
+  spaceId?: number;
+  keep?: "all" | string[];
+  closed?: boolean;
+  ownership?: string;
+  reason?: string;
+}
+
 interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -50,7 +60,7 @@ export class EgoBridge {
   private connectPromise: Promise<void> | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
-  private exitHooked = false;
+  private exitListener: (() => void) | null = null;
 
   constructor(private readonly config: FlowConfig) {}
 
@@ -59,11 +69,17 @@ export class EgoBridge {
   }
 
   private ensureExitCleanup(): void {
-    if (this.exitHooked) return;
-    this.exitHooked = true;
-    process.once("exit", () => {
+    if (this.exitListener) return;
+    this.exitListener = () => {
       this.closeSync();
-    });
+    };
+    process.once("exit", this.exitListener);
+  }
+
+  private detachExitCleanup(): void {
+    if (!this.exitListener) return;
+    process.off("exit", this.exitListener);
+    this.exitListener = null;
   }
 
   private rejectAllPending(reason: string): void {
@@ -75,6 +91,7 @@ export class EgoBridge {
   }
 
   private teardown(reason?: string): void {
+    this.detachExitCleanup();
     if (this.socket) {
       try {
         this.socket.destroy();

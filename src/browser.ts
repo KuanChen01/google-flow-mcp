@@ -1,16 +1,24 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import {
   ensureDir,
   inferBrowserLabel,
+  isEgoExecutablePath,
   resolveBackend,
   type BrowserBackend,
   type FlowConfig,
   type ResolvedBackend,
 } from "./config.js";
-import { EgoBridge, type EgoFlowTabResult, type EgoProfileInfo, type EgoSpaceInfo } from "./ego/bridge.js";
+import {
+  EgoBridge,
+  type EgoFinishSpaceRpcResult,
+  type EgoFlowTabResult,
+  type EgoProfileInfo,
+  type EgoSpaceInfo,
+} from "./ego/bridge.js";
 import { EgoPage } from "./ego/locator.js";
 import type { FlowPage } from "./page-types.js";
 
@@ -48,7 +56,23 @@ export interface EgoRuntimeDetails {
   profileName?: string;
   pageLabel?: string;
   handedOff?: boolean;
+  idleReleaseSeconds?: number;
   availableProfiles?: EgoProfileInfo[];
+}
+
+export interface EgoFinishResult {
+  backend: ResolvedBackend;
+  finished: boolean;
+  spaceName?: string;
+  spaceId?: number;
+  keep?: "all" | string[];
+  closed?: boolean;
+  ownership?: string;
+  reason?: string;
+}
+
+export interface FlowBrowserManagerOptions {
+  enableIdleTimer?: boolean;
 }
 
 export interface BrowserRuntimeInfo {
@@ -92,6 +116,11 @@ export async function launchVisibleBrowser(config: FlowConfig, startUrl?: string
     "--no-default-browser-check",
     "--window-size=1440,960",
   ];
+
+  if (isEgoExecutablePath(config.browserPath)) {
+    // Prevent a CDP-mode ego.exe from sharing the default ego-browser IPC pipe with desktop ego lite
+    args.push(`--ego-server-name=${config.egoServerName || `flow-cdp-${config.cdpPort}`}`);
+  }
 
   if (config.proxyServer) {
     args.push(`--proxy-server=${config.proxyServer}`);
@@ -211,10 +240,20 @@ interface SharedLockPayload {
   egoSpaceName?: string;
 }
 
+interface WatcherLeasePayload {
+  pid: number;
+  spaceName: string;
+  startedAt: number;
+  heartbeatAt: number;
+  jobId?: string;
+  projectId?: string;
+}
+
 export class FlowBrowserManager {
   private activeBackend: ResolvedBackend;
   private runtimeSpaceName: string;
   private runtimeProfile?: string;
+  private readonly enableIdleTimer: boolean;
 
   // CDP / Playwright state
   private browser: Browser | null = null;
@@ -226,20 +265,25 @@ export class FlowBrowserManager {
   private egoSpaceInfo: EgoSpaceInfo | null = null;
   private egoAvailableProfiles: EgoProfileInfo[] = [];
   private egoHandedOff = false;
+  private egoMayBeAgentOwned = false;
+  private idleReleaseTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Shared state
   private lockChain: Promise<void> = Promise.resolve();
+  private activeLockCount = 0;
   private heldLockPath: string | null = null;
-  private exitCleanupRegistered = false;
+  private readonly heldWatcherLeasePaths = new Set<string>();
+  private exitCleanupListener: (() => void) | null = null;
   private readonly hookedPages = new WeakSet<Page>();
   private readonly asbToMediaId = new Map<string, string>();
   private readonly syncedProjects = new Set<string>();
   private windowState?: { page: FlowPage; minimized: boolean };
 
-  constructor(public readonly config: FlowConfig) {
+  constructor(public readonly config: FlowConfig, options: FlowBrowserManagerOptions = {}) {
     this.activeBackend = config.resolvedBackend;
     this.runtimeSpaceName = config.egoSpaceName;
     this.runtimeProfile = config.egoProfile;
+    this.enableIdleTimer = options.enableIdleTimer ?? true;
   }
 
   getActiveBackend(): ResolvedBackend {
@@ -263,6 +307,7 @@ export class FlowBrowserManager {
           profileName: this.egoSpaceInfo?.profileName,
           pageLabel: this.egoPage?.label,
           handedOff: this.egoHandedOff || undefined,
+          idleReleaseSeconds: this.config.egoIdleReleaseMs > 0 ? this.config.egoIdleReleaseMs / 1000 : 0,
           availableProfiles: this.egoAvailableProfiles.length > 0 ? this.egoAvailableProfiles : undefined,
         },
       };
@@ -290,10 +335,12 @@ export class FlowBrowserManager {
       }
     }
     if (options.spaceName?.trim() && options.spaceName.trim() !== this.runtimeSpaceName) {
+      this.cancelIdleRelease();
       this.runtimeSpaceName = options.spaceName.trim();
       this.egoPage = null;
       this.egoSpaceInfo = null;
       this.egoHandedOff = false;
+      this.egoMayBeAgentOwned = false;
     }
     if (options.profile !== undefined) {
       this.runtimeProfile = options.profile.trim() || undefined;
@@ -323,7 +370,9 @@ export class FlowBrowserManager {
     try {
       const res = await this.egoBridge.call<{ handedOff: boolean; space?: EgoSpaceInfo }>("handOffSpace", {}, { autoLaunch: false });
       if (res.handedOff) {
+        this.cancelIdleRelease();
         this.egoHandedOff = true;
+        this.egoMayBeAgentOwned = false;
         if (res.space) this.egoSpaceInfo = res.space;
       }
       return res.handedOff;
@@ -332,7 +381,304 @@ export class FlowBrowserManager {
     }
   }
 
+  cancelIdleRelease(): void {
+    if (this.idleReleaseTimer) {
+      clearTimeout(this.idleReleaseTimer);
+      this.idleReleaseTimer = null;
+    }
+  }
+
+  private getWatcherLeaseDir(): string {
+    return `${this.config.sharedLockPath}.watchers`;
+  }
+
+  acquireWatcherLease(meta: { jobId?: string; projectId?: string } = {}): () => void {
+    const leaseDir = this.getWatcherLeaseDir();
+    ensureDir(leaseDir);
+    this.ensureExitCleanupRegistered();
+
+    const leasePath = path.join(leaseDir, `pid-${process.pid}-${crypto.randomBytes(4).toString("hex")}.json`);
+    const now = Date.now();
+    const payload: WatcherLeasePayload = {
+      pid: process.pid,
+      spaceName: this.runtimeSpaceName,
+      startedAt: now,
+      heartbeatAt: now,
+      jobId: meta.jobId,
+      projectId: meta.projectId,
+    };
+
+    try {
+      fs.writeFileSync(leasePath, JSON.stringify(payload), "utf8");
+      this.heldWatcherLeasePaths.add(leasePath);
+    } catch {
+      return () => {};
+    }
+
+    const heartbeat = setInterval(() => {
+      if (!this.heldWatcherLeasePaths.has(leasePath)) return;
+      try {
+        fs.writeFileSync(leasePath, JSON.stringify({ ...payload, heartbeatAt: Date.now() }), "utf8");
+      } catch {
+        // Best-effort heartbeat
+      }
+    }, 5000);
+    heartbeat.unref();
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      clearInterval(heartbeat);
+      this.heldWatcherLeasePaths.delete(leasePath);
+      try {
+        fs.unlinkSync(leasePath);
+      } catch {
+        // Already removed
+      }
+      try {
+        if (fs.readdirSync(leaseDir).length === 0) {
+          fs.rmdirSync(leaseDir);
+        }
+      } catch {
+        // Ignore non-empty or concurrently modified directory
+      }
+    };
+  }
+
+  hasActiveWatcherLeases(excludeSelf = false): boolean {
+    const leaseDir = this.getWatcherLeaseDir();
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(leaseDir);
+    } catch {
+      return false;
+    }
+
+    const staleAfterMs = 60_000;
+    let foundActive = false;
+
+    for (const file of entries) {
+      if (!file.endsWith(".json")) continue;
+      const fullPath = path.join(leaseDir, file);
+      try {
+        const raw = fs.readFileSync(fullPath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<WatcherLeasePayload>;
+        const ownerPid = parsed.pid ?? 0;
+        const lastBeat = parsed.heartbeatAt ?? parsed.startedAt ?? 0;
+        const alive = ownerPid > 0 && isProcessAlive(ownerPid);
+        const fresh = lastBeat > 0 && Date.now() - lastBeat <= staleAfterMs;
+        if (!alive || !fresh) {
+          try {
+            fs.unlinkSync(fullPath);
+          } catch {
+            // Ignore race
+          }
+          continue;
+        }
+        if (excludeSelf && ownerPid === process.pid) {
+          continue;
+        }
+        if (!parsed.spaceName || parsed.spaceName === this.runtimeSpaceName) {
+          foundActive = true;
+        }
+      } catch {
+        try {
+          const st = fs.statSync(fullPath);
+          if (Date.now() - st.mtimeMs > 5000) {
+            fs.unlinkSync(fullPath);
+          }
+        } catch {
+          // Ignore race
+        }
+      }
+    }
+
+    return foundActive;
+  }
+
+  isCrossProcessLockHeldByOther(): boolean {
+    if (!this.config.sharedLockEnabled) return false;
+    try {
+      const raw = fs.readFileSync(this.config.sharedLockPath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<SharedLockPayload>;
+      const ownerPid = parsed.pid ?? 0;
+      const lastBeat = parsed.heartbeatAt ?? parsed.acquiredAt ?? 0;
+      if (!ownerPid || ownerPid === process.pid) return false;
+      if (!isProcessAlive(ownerPid)) return false;
+      return lastBeat > 0 && Date.now() - lastBeat <= 60_000;
+    } catch {
+      return false;
+    }
+  }
+
+  private scheduleIdleRelease(): void {
+    this.cancelIdleRelease();
+    if (
+      !this.enableIdleTimer ||
+      this.activeBackend !== "ego" ||
+      this.config.egoIdleReleaseMs <= 0 ||
+      !this.egoMayBeAgentOwned ||
+      this.egoHandedOff ||
+      this.activeLockCount > 0
+    ) {
+      return;
+    }
+    this.idleReleaseTimer = setTimeout(() => {
+      this.idleReleaseTimer = null;
+      void this.onIdleReleaseTimer();
+    }, this.config.egoIdleReleaseMs);
+    this.idleReleaseTimer.unref();
+  }
+
+  private async onIdleReleaseTimer(): Promise<void> {
+    if (
+      this.activeBackend !== "ego" ||
+      !this.egoMayBeAgentOwned ||
+      this.egoHandedOff ||
+      this.activeLockCount > 0
+    ) {
+      return;
+    }
+    if (this.isCrossProcessLockHeldByOther() || this.hasActiveWatcherLeases()) {
+      this.scheduleIdleRelease();
+      return;
+    }
+    await this.releaseEgoSpaceIfIdle().catch(() => {});
+  }
+
+  async releaseEgoSpaceIfIdle(): Promise<EgoFinishResult | null> {
+    if (this.activeBackend !== "ego" || !this.egoMayBeAgentOwned || this.egoHandedOff) {
+      return null;
+    }
+    let deferredToWatcher = false;
+    const result = await this.withLock(
+      async () => {
+        if (this.activeBackend !== "ego" || !this.egoMayBeAgentOwned || this.egoHandedOff) {
+          return null;
+        }
+        if (this.hasActiveWatcherLeases()) {
+          deferredToWatcher = true;
+          return null;
+        }
+        return this.finishEgoSpace({
+          keepTabs: true,
+          onlyIfAgentOwned: true,
+          closeBridge: true,
+        });
+      },
+      { skipRescheduleIdle: true },
+    );
+    if (deferredToWatcher) {
+      this.scheduleIdleRelease();
+    }
+    return result;
+  }
+
+  async finishEgoSpace(
+    options: {
+      keepTabs?: boolean;
+      spaceName?: string;
+      onlyIfAgentOwned?: boolean;
+      closeBridge?: boolean;
+    } = {},
+  ): Promise<EgoFinishResult> {
+    if (this.activeBackend !== "ego") {
+      await this.close();
+      return {
+        backend: "cdp",
+        finished: false,
+        reason: "Disconnected CDP client (Ego TaskSpace finish applies to the Ego-native backend only).",
+      };
+    }
+
+    const targetSpace = options.spaceName?.trim() || this.runtimeSpaceName;
+    const targetingActive = targetSpace === this.runtimeSpaceName;
+    const keep: "all" | string[] = options.keepTabs ? "all" : [];
+    const onlyIfAgentOwned = Boolean(options.onlyIfAgentOwned);
+    const closeBridge = options.closeBridge ?? targetingActive;
+
+    if (targetingActive) {
+      this.cancelIdleRelease();
+    }
+
+    if (onlyIfAgentOwned && !this.egoBridge?.isConnected() && !this.egoMayBeAgentOwned) {
+      return {
+        backend: "ego",
+        finished: false,
+        spaceName: targetSpace,
+        keep,
+        reason: "not_connected",
+      };
+    }
+
+    const bridge = this.getOrCreateEgoBridge();
+    let res: EgoFinishSpaceRpcResult;
+    try {
+      res = await bridge.call<EgoFinishSpaceRpcResult>(
+        "finishSpace",
+        {
+          spaceName: targetSpace,
+          keep,
+          onlyIfAgentOwned,
+        },
+        { autoLaunch: false, timeoutMs: 15_000 },
+      );
+    } catch (err) {
+      if (onlyIfAgentOwned) {
+        if (targetingActive) {
+          this.egoPage = null;
+          this.egoMayBeAgentOwned = false;
+        }
+        if (closeBridge && this.egoBridge) {
+          await this.egoBridge.close().catch(() => {});
+          this.egoBridge = null;
+        }
+        return {
+          backend: "ego",
+          finished: false,
+          spaceName: targetSpace,
+          keep,
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+      throw err;
+    }
+
+    if (targetingActive) {
+      this.egoPage = null;
+      this.egoMayBeAgentOwned = false;
+      if (res.closed) {
+        this.egoSpaceInfo = null;
+        this.egoHandedOff = false;
+        this.asbToMediaId.clear();
+        this.syncedProjects.clear();
+      } else if (res.ownership) {
+        this.egoSpaceInfo = {
+          spaceId: res.spaceId ?? this.egoSpaceInfo?.spaceId ?? 0,
+          spaceName: res.spaceName || targetSpace,
+          ownership: res.ownership,
+          profileId: this.egoSpaceInfo?.profileId,
+          profileName: this.egoSpaceInfo?.profileName,
+        };
+        this.egoHandedOff = res.ownership === "agentDelegatedToUser";
+      }
+    }
+
+    if (closeBridge && this.egoBridge) {
+      await this.egoBridge.close().catch(() => {});
+      this.egoBridge = null;
+    }
+
+    return {
+      backend: "ego",
+      ...res,
+    };
+  }
+
   async close(): Promise<void> {
+    this.cancelIdleRelease();
+    this.egoMayBeAgentOwned = false;
     if (this.egoBridge) {
       await this.egoBridge.close().catch(() => {});
       this.egoBridge = null;
@@ -343,6 +689,7 @@ export class FlowBrowserManager {
       await this.browser.close().catch(() => {});
       this.browser = null;
     }
+    this.maybeDetachExitCleanup();
   }
 
   // Playwright emulates focus, so document.visibilityState may still say visible
@@ -466,21 +813,37 @@ export class FlowBrowserManager {
   }
 
   private ensureExitCleanupRegistered(): void {
-    if (this.exitCleanupRegistered) return;
-    this.exitCleanupRegistered = true;
-    process.once("exit", () => {
-      if (!this.heldLockPath) return;
-      try {
-        const raw = fs.readFileSync(this.heldLockPath, "utf8");
-        const parsed = JSON.parse(raw) as Partial<SharedLockPayload>;
-        if (parsed.pid === process.pid) {
-          fs.unlinkSync(this.heldLockPath);
+    if (this.exitCleanupListener) return;
+    this.exitCleanupListener = () => {
+      if (this.heldLockPath) {
+        try {
+          const raw = fs.readFileSync(this.heldLockPath, "utf8");
+          const parsed = JSON.parse(raw) as Partial<SharedLockPayload>;
+          if (parsed.pid === process.pid) {
+            fs.unlinkSync(this.heldLockPath);
+          }
+        } catch {
+          // Ignore cleanup errors on exit
         }
-      } catch {
-        // Ignore cleanup errors on exit
+        this.heldLockPath = null;
       }
-      this.heldLockPath = null;
-    });
+      for (const leasePath of this.heldWatcherLeasePaths) {
+        try {
+          fs.unlinkSync(leasePath);
+        } catch {
+          // Ignore cleanup errors on exit
+        }
+      }
+      this.heldWatcherLeasePaths.clear();
+    };
+    process.once("exit", this.exitCleanupListener);
+  }
+
+  private maybeDetachExitCleanup(): void {
+    if (this.exitCleanupListener && !this.heldLockPath && this.heldWatcherLeasePaths.size === 0) {
+      process.off("exit", this.exitCleanupListener);
+      this.exitCleanupListener = null;
+    }
   }
 
   private async acquireCrossProcessLock(): Promise<() => void> {
@@ -599,7 +962,9 @@ export class FlowBrowserManager {
     }
   }
 
-  async withLock<T>(fn: () => Promise<T>): Promise<T> {
+  async withLock<T>(fn: () => Promise<T>, options: { skipRescheduleIdle?: boolean } = {}): Promise<T> {
+    this.activeLockCount += 1;
+    this.cancelIdleRelease();
     let releaseLocal!: () => void;
     const next = new Promise<void>((resolve) => {
       releaseLocal = resolve;
@@ -616,7 +981,11 @@ export class FlowBrowserManager {
       try {
         releaseCrossProcess?.();
       } finally {
+        this.activeLockCount = Math.max(0, this.activeLockCount - 1);
         releaseLocal();
+        if (!options.skipRescheduleIdle) {
+          this.scheduleIdleRelease();
+        }
       }
     }
   }
@@ -645,6 +1014,7 @@ export class FlowBrowserManager {
     this.egoSpaceInfo = res.space;
     this.egoAvailableProfiles = res.availableProfiles || [];
     this.egoHandedOff = false;
+    this.egoMayBeAgentOwned = (res.space.ownership || "agent") === "agent";
 
     if (this.egoPage && this.egoPage.label === res.label && this.egoPage.targetId === res.targetId && !this.egoPage.isClosed()) {
       await this.egoPage.syncUrl().catch(() => {});
@@ -1020,11 +1390,102 @@ export class FlowBrowserManager {
     return outPath;
   }
 
+  private async recycleEgoWorker(clearFileChooserIntercept = false): Promise<EgoPage> {
+    const bridge = this.getOrCreateEgoBridge();
+    await bridge.close().catch(() => {});
+    // Re-attach the active TaskSpace and Page on the SAME EgoBridge instance so any
+    // existing EgoPage / EgoLocator references in the caller remain valid.
+    const res = await bridge.call<EgoFlowTabResult>(
+      "getFlowTab",
+      {
+        spaceName: this.runtimeSpaceName,
+        profile: this.runtimeProfile,
+        createIfMissing: false,
+        flowUrl: this.config.flowUrl,
+        navigate: false,
+      },
+      { autoLaunch: false, timeoutMs: 30_000 },
+    );
+    this.egoSpaceInfo = res.space;
+    this.egoAvailableProfiles = res.availableProfiles || [];
+    this.egoHandedOff = false;
+    this.egoMayBeAgentOwned = (res.space.ownership || "agent") === "agent";
+    if (!this.egoPage || this.egoPage.label !== res.label || this.egoPage.targetId !== res.targetId || this.egoPage.isClosed()) {
+      this.egoPage = new EgoPage(bridge, res.label, res.targetId, res.url);
+    }
+    if (clearFileChooserIntercept) {
+      await this.egoPage.cdp("Page.setInterceptFileChooserDialog", { enabled: false }, 2000).catch(() => {});
+    }
+    return this.egoPage;
+  }
+
+  async uploadWithFileChooser(
+    page: FlowPage,
+    triggerClick: () => Promise<void>,
+    files: string | string[],
+    timeoutMs = 10_000,
+  ): Promise<void> {
+    if (!(page instanceof EgoPage)) {
+      const [fileChooser] = await Promise.all([
+        page.waitForEvent("filechooser", { timeout: timeoutMs }),
+        triggerClick(),
+      ]);
+      await fileChooser.setFiles(files);
+      return;
+    }
+
+    const bridge = this.getOrCreateEgoBridge();
+    let targetPage: EgoPage = page;
+
+    const arm = async () =>
+      bridge.call<{ id: string }>(
+        "fileChooser.arm",
+        { pageLabel: targetPage.label, timeout: timeoutMs },
+        { autoLaunch: false, timeoutMs: 15_000 },
+      );
+
+    let armed: { id: string };
+    try {
+      armed = await arm();
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (code === "EGO_FILE_CHOOSER_LOCKED" || /already waiting for a file chooser/i.test(msg)) {
+        targetPage = await this.recycleEgoWorker(true);
+        armed = await arm();
+      } else {
+        throw err;
+      }
+    }
+
+    try {
+      await triggerClick();
+      await bridge.call(
+        "fileChooser.wait",
+        { id: armed.id },
+        { autoLaunch: false, timeoutMs: timeoutMs + 10_000 },
+      );
+      await bridge.call(
+        "fileChooser.setFiles",
+        { id: armed.id, files },
+        { autoLaunch: false, timeoutMs: 30_000 },
+      );
+    } catch (err) {
+      const cancelRes = await bridge
+        .call<{ ok: boolean; stillPending?: boolean }>("fileChooser.cancel", { id: armed.id }, { autoLaunch: false })
+        .catch(() => ({ ok: false, stillPending: true }));
+      if (cancelRes.stillPending) {
+        await this.recycleEgoWorker(true).catch(() => {});
+      }
+      throw err;
+    }
+  }
+
   private async downloadViaEgo(
     triggerDownload: () => Promise<void>,
     options: { outputPath?: string; outputDir?: string; timeoutMs?: number },
   ): Promise<CdpDownloadResult> {
-    const page = this.egoPage || (await this.getEgoFlowPage({ autoLaunch: false, navigate: false }));
+    let page = this.egoPage || (await this.getEgoFlowPage({ autoLaunch: false, navigate: false }));
     const bridge = this.getOrCreateEgoBridge();
     const timeoutMs = options.timeoutMs ?? 120_000;
     const targetDir = ensureDir(
@@ -1033,28 +1494,58 @@ export class FlowBrowserManager {
         : path.resolve(options.outputDir || this.config.downloadDir),
     );
 
-    const armed = await bridge.call<{ id: string }>(
-      "download.arm",
-      { pageLabel: page.label, timeout: timeoutMs },
-      { autoLaunch: false },
-    );
+    const arm = async () =>
+      bridge.call<{ id: string }>(
+        "download.arm",
+        { pageLabel: page.label, timeout: timeoutMs },
+        { autoLaunch: false, timeoutMs: 15_000 },
+      );
+
+    let armed: { id: string };
+    try {
+      armed = await arm();
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (code === "EGO_ACTIVE_DOWNLOAD_LOCK" || /already has an active download wait/i.test(msg)) {
+        page = await this.recycleEgoWorker();
+        armed = await arm();
+      } else {
+        throw err;
+      }
+    }
 
     try {
       await triggerDownload();
     } catch (err) {
-      await bridge.call("download.cancel", { id: armed.id }, { autoLaunch: false }).catch(() => {});
+      const cancelRes = await bridge
+        .call<{ ok: boolean; stillPending?: boolean }>("download.cancel", { id: armed.id }, { autoLaunch: false })
+        .catch(() => ({ ok: false, stillPending: true }));
+      if (cancelRes.stillPending) {
+        await this.recycleEgoWorker().catch(() => {});
+      }
       throw err;
     }
 
-    return bridge.call<CdpDownloadResult>(
-      "download.complete",
-      {
-        id: armed.id,
-        outputPath: options.outputPath ? path.resolve(options.outputPath) : undefined,
-        targetDir,
-      },
-      { autoLaunch: false, timeoutMs: timeoutMs + 15_000 },
-    );
+    try {
+      return await bridge.call<CdpDownloadResult>(
+        "download.complete",
+        {
+          id: armed.id,
+          outputPath: options.outputPath ? path.resolve(options.outputPath) : undefined,
+          targetDir,
+        },
+        { autoLaunch: false, timeoutMs: timeoutMs + 15_000 },
+      );
+    } catch (err) {
+      const cancelRes = await bridge
+        .call<{ ok: boolean; stillPending?: boolean }>("download.cancel", { id: armed.id }, { autoLaunch: false })
+        .catch(() => ({ ok: false, stillPending: true }));
+      if (cancelRes.stillPending) {
+        await this.recycleEgoWorker().catch(() => {});
+      }
+      throw err;
+    }
   }
 
   async downloadViaCdp(

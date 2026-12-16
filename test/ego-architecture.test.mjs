@@ -10,6 +10,7 @@ import {
   detectBrowserPath,
   detectEgoBrowserPath,
   inferBrowserLabel,
+  isEgoExecutablePath,
   loadConfig,
   resolveBackend,
 } from "../dist/config.js";
@@ -42,9 +43,17 @@ test("config auto-detection prioritizes Ego native backend and ego.exe executabl
   assert.equal(cfgAuto.resolvedBackend, "ego");
   assert.equal(cfgAuto.browserPath, winEgoApp);
   assert.equal(cfgAuto.chromePath, winEgoApp);
+  assert.equal(cfgAuto.egoIdleReleaseMs, 30_000);
   assert.match(cfgAuto.sharedLockPath, /flow-ego-google-flow\.lock$/);
   assert.equal(inferBrowserLabel("ego", winEgoApp), "Ego browser (native)");
   assert.equal(inferBrowserLabel("cdp", winEgoApp), "Ego browser (CDP)");
+
+  const cfgCustomIdle = loadConfig({ ...baseOpts, env: { ...baseOpts.env, FLOW_EGO_IDLE_RELEASE_SECONDS: "12.5" } });
+  assert.equal(cfgCustomIdle.egoIdleReleaseMs, 12_500);
+  const cfgIdleZero = loadConfig({ ...baseOpts, env: { ...baseOpts.env, FLOW_EGO_IDLE_RELEASE_SECONDS: "0" } });
+  assert.equal(cfgIdleZero.egoIdleReleaseMs, 0);
+  const cfgIdleOff = loadConfig({ ...baseOpts, env: { ...baseOpts.env, FLOW_EGO_IDLE_RELEASE_SECONDS: "off" } });
+  assert.equal(cfgIdleOff.egoIdleReleaseMs, 0);
 
   // Explicit CDP backend still prefers ego.exe over Chrome/Edge
   const cfgCdp = loadConfig({ ...baseOpts, env: { ...baseOpts.env, FLOW_BROWSER_BACKEND: "cdp" } });
@@ -96,7 +105,8 @@ test("EgoLocator DOM step resolver supports Flow CSS, :visible, :has-text, :has,
     return;
   }
 
-  const browser = await chromium.launch({ executablePath: cfg.browserPath, headless: true });
+  const launchArgs = isEgoExecutablePath(cfg.browserPath) ? [`--ego-server-name=flow-test-dom-${process.pid}`] : [];
+  const browser = await chromium.launch({ executablePath: cfg.browserPath, headless: true, args: launchArgs });
   t.after(() => browser.close());
   const page = await browser.newPage();
   await page.setContent(`
@@ -286,5 +296,334 @@ test("live Ego-native bridge, EgoPage, EgoLocator, screenshot, and native downlo
   } finally {
     await manager.close().catch(() => {});
     await cleanupSpace();
+  }
+});
+
+test("watcher lease lifecycle tracks active watchers and prunes stale PIDs", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flow-lease-test-"));
+  try {
+    const lockPath = path.join(tmpDir, "flow-ego-test.lock");
+    const fakeCfg = {
+      ...loadConfig(),
+      egoSpaceName: "Test Space",
+      sharedLockPath: lockPath,
+      sharedLockEnabled: true,
+    };
+    const mgr = new FlowBrowserManager(fakeCfg, { enableIdleTimer: false });
+    assert.equal(mgr.hasActiveWatcherLeases(), false);
+
+    const release = mgr.acquireWatcherLease({ jobId: "job-1", projectId: "proj-1" });
+    assert.equal(mgr.hasActiveWatcherLeases(), true);
+    assert.equal(mgr.hasActiveWatcherLeases(true), false);
+
+    release();
+    assert.equal(mgr.hasActiveWatcherLeases(), false);
+
+    // Stale lease from dead PID should be pruned automatically
+    const leaseDir = `${lockPath}.watchers`;
+    fs.mkdirSync(leaseDir, { recursive: true });
+    const staleFile = path.join(leaseDir, "pid-99999999-dead.json");
+    fs.writeFileSync(
+      staleFile,
+      JSON.stringify({ pid: 99999999, spaceName: "Test Space", startedAt: Date.now() - 120_000, heartbeatAt: Date.now() - 120_000 }),
+      "utf8",
+    );
+    assert.equal(mgr.hasActiveWatcherLeases(), false);
+    assert.equal(fs.existsSync(staleFile), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("live Ego auto idle release, watcher lease deferral, warm re-claim, handOff safety, and explicit finish", async (t) => {
+  const cfg = loadConfig();
+  if (cfg.resolvedBackend !== "ego" || !cfg.egoBrowserPath) {
+    t.skip("ego-browser not installed on this machine.");
+    return;
+  }
+
+  const probeBridge = new EgoBridge(cfg);
+  try {
+    await probeBridge.ensureConnected(false);
+  } catch {
+    await probeBridge.close().catch(() => {});
+    t.skip("ego lite is not currently running.");
+    return;
+  }
+  await probeBridge.close();
+
+  let pageHits = 0;
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === "/warm") pageHits += 1;
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
+    res.end(`<!doctype html><html><head><title>Warm Lifecycle</title></head><body><h1>Hit ${pageHits}</h1><script>window.__hit = ${pageHits};</script></body></html>`);
+  });
+  await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const port = httpServer.address().port;
+  t.after(
+    () =>
+      new Promise((resolve) => {
+        httpServer.close(() => resolve());
+        httpServer.closeAllConnections?.();
+      }),
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flow-ego-lifecycle-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const testSpaceName = `__flow_mcp_lifecycle_${Date.now()}__`;
+  const testConfig = {
+    ...cfg,
+    backend: "ego",
+    resolvedBackend: "ego",
+    egoSpaceName: testSpaceName,
+    egoIdleReleaseMs: 350,
+    flowUrl: `http://127.0.0.1:${port}/warm`,
+    downloadDir: path.join(tmpDir, "downloads"),
+    debugDir: path.join(tmpDir, "debug"),
+    sharedLockEnabled: true,
+    sharedLockPath: path.join(tmpDir, "flow-ego-lifecycle.lock"),
+  };
+
+  const getSpaceState = async () => {
+    const b = new EgoBridge(testConfig);
+    try {
+      const spaces = await b.call("listSpaces", {}, { autoLaunch: false });
+      const found = spaces.find((s) => s.name === testSpaceName);
+      return { ownership: found?.ownership ?? null, found, allSpaces: spaces.map((s) => ({ id: s.id, name: s.name, ownership: s.ownership })) };
+    } finally {
+      await b.close().catch(() => {});
+    }
+  };
+  const getSpaceOwnership = async () => (await getSpaceState()).ownership;
+
+  const manager = new FlowBrowserManager(testConfig);
+  const watcher = new FlowBrowserManager(testConfig, { enableIdleTimer: false });
+
+  try {
+    // 1. Open space and mark JS state inside page; hold a watcher lease to defer idle release
+    const releaseLease = watcher.acquireWatcherLease({ jobId: "test-watch" });
+    try {
+      await manager.withLock(async () => {
+        const page = await manager.getFlowPage({ autoLaunch: true, navigate: true });
+        await page.goto(`http://127.0.0.1:${port}/warm`, { waitUntil: "load" });
+        await page.evaluate(() => {
+          window.__warmMarker = "preserved-across-idle";
+        });
+      });
+
+      const s1 = await getSpaceState();
+      assert.equal(
+        s1.ownership,
+        "agent",
+        `expected agent ownership for ${testSpaceName}; runtime=${JSON.stringify(manager.getRuntimeInfo())}; spaces=${JSON.stringify(s1.allSpaces)}`,
+      );
+      // Wait longer than egoIdleReleaseMs while watcher lease is held -> must stay "agent"
+      await new Promise((r) => setTimeout(r, 700));
+      assert.equal(await getSpaceOwnership(), "agent", "watcher lease should defer idle auto-release");
+    } finally {
+      releaseLease();
+    }
+
+    // 2. After watcher lease is released, idle timer should automatically transition ownership -> "user"
+    const waitDeadline = Date.now() + 4000;
+    let ownershipAfterIdle = await getSpaceOwnership();
+    while (ownershipAfterIdle === "agent" && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      ownershipAfterIdle = await getSpaceOwnership();
+    }
+    assert.equal(ownershipAfterIdle, "user", "idle timer should release Running state back to user ownership");
+
+    // 3. Next operation re-claims the warm Space without reloading the page
+    const hitsBeforeReclaim = pageHits;
+    const warmState = await manager.withLock(async () => {
+      const page = await manager.getFlowPage({ autoLaunch: false, navigate: false });
+      return page.evaluate(() => ({
+        marker: window.__warmMarker,
+        hit: window.__hit,
+      }));
+    });
+    assert.equal(warmState.marker, "preserved-across-idle");
+    assert.equal(pageHits, hitsBeforeReclaim, "warm re-claim should not reload the page");
+    assert.equal(await getSpaceOwnership(), "agent");
+
+    // 4. Hand-off protection: handed-off Space must NOT be reclaimed or altered by idle release
+    const handedOff = await manager.handOffEgoControl();
+    assert.equal(handedOff, true);
+    assert.equal(await getSpaceOwnership(), "agentDelegatedToUser");
+    await new Promise((r) => setTimeout(r, 550));
+    await manager.releaseEgoSpaceIfIdle();
+    assert.equal(await getSpaceOwnership(), "agentDelegatedToUser");
+
+    // 5. Explicit flow_finish(keepTabs=false) closes the Space completely
+    const finishRes = await manager.finishEgoSpace({ keepTabs: false });
+    assert.equal(finishRes.finished, true);
+    assert.equal(finishRes.closed, true);
+    assert.equal(await getSpaceOwnership(), null);
+  } finally {
+    await manager.close().catch(() => {});
+    await watcher.close().catch(() => {});
+    // Best-effort cleanup if any earlier assertion failed
+    const b = new EgoBridge(testConfig);
+    try {
+      await b.call("finishSpace", { spaceName: testSpaceName, keep: [] }, { autoLaunch: false });
+    } catch {
+      // ignore
+    } finally {
+      await b.close().catch(() => {});
+    }
+  }
+});
+
+test("live Ego fileChooser sequencing, lockup recovery, and canceled download lock recovery", async (t) => {
+  const cfg = loadConfig();
+  if (cfg.resolvedBackend !== "ego" || !cfg.egoBrowserPath) {
+    t.skip("ego-browser not installed on this machine.");
+    return;
+  }
+
+  const probeBridge = new EgoBridge(cfg);
+  try {
+    await probeBridge.ensureConnected(false);
+  } catch {
+    await probeBridge.close().catch(() => {});
+    t.skip("ego lite is not currently running.");
+    return;
+  }
+  await probeBridge.close();
+
+  const httpServer = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
+    res.end(`<!doctype html>
+      <html>
+        <head><title>Ego FileChooser & Blob Download Test</title></head>
+        <body>
+          <input id="file-input" type="file" />
+          <button id="upload-btn" onclick="document.getElementById('file-input').click()">Upload</button>
+          <div id="upload-result">none</div>
+          <button id="blob-dl">Download Blob</button>
+          <script>
+            document.getElementById("file-input").addEventListener("change", (e) => {
+              const files = Array.from(e.target.files || []).map((f) => f.name).join(",");
+              document.getElementById("upload-result").textContent = files || "empty";
+            });
+            document.getElementById("blob-dl").addEventListener("click", (e) => {
+              window.__dlTrusted = e.isTrusted;
+              const blob = new Blob(["trusted-blob-payload"], { type: "text/plain" });
+              const u = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = u;
+              a.download = "trusted-blob.txt";
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+            });
+          </script>
+        </body>
+      </html>`);
+  });
+  await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const port = httpServer.address().port;
+  t.after(
+    () =>
+      new Promise((resolve) => {
+        httpServer.close(() => resolve());
+        httpServer.closeAllConnections?.();
+      }),
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flow-ego-fc-dl-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const sampleFile1 = path.join(tmpDir, "ref-alpha.txt");
+  const sampleFile2 = path.join(tmpDir, "ref-beta.txt");
+  fs.writeFileSync(sampleFile1, "alpha", "utf8");
+  fs.writeFileSync(sampleFile2, "beta", "utf8");
+
+  const testSpaceName = `__flow_mcp_fc_dl_${Date.now()}__`;
+  const testConfig = {
+    ...cfg,
+    backend: "ego",
+    resolvedBackend: "ego",
+    egoSpaceName: testSpaceName,
+    egoIdleReleaseMs: 0,
+    flowUrl: `http://127.0.0.1:${port}/`,
+    downloadDir: path.join(tmpDir, "downloads"),
+    debugDir: path.join(tmpDir, "debug"),
+    sharedLockEnabled: false,
+  };
+
+  const manager = new FlowBrowserManager(testConfig, { enableIdleTimer: false });
+  try {
+    const page = await manager.getFlowPage({ autoLaunch: true, navigate: true });
+    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "load" });
+
+    // 1. Clean sequential arm-before-click upload works on first try
+    await manager.uploadWithFileChooser(
+      page,
+      async () => {
+        await page.locator("#upload-btn").first().click();
+      },
+      sampleFile1,
+      8000,
+    );
+    assert.equal(await page.locator("#upload-result").innerText(), "ref-alpha.txt");
+
+    // 2. Aborted trigger mid-upload does NOT leave "this Page is already waiting for a file chooser"
+    await assert.rejects(
+      manager.uploadWithFileChooser(
+        page,
+        async () => {
+          throw new Error("simulated-click-abort");
+        },
+        sampleFile2,
+        10_000,
+      ),
+      /simulated-click-abort/,
+    );
+
+    // Immediate retry must succeed cleanly without waiting for the old 10s timeout
+    await manager.uploadWithFileChooser(
+      page,
+      async () => {
+        await page.locator("#upload-btn").first().click();
+      },
+      sampleFile2,
+      8000,
+    );
+    assert.equal(await page.locator("#upload-result").innerText(), "ref-beta.txt");
+
+    // 3. Aborted download trigger does NOT leave a dangling 30s Ego download wait lock
+    await assert.rejects(
+      manager.downloadMedia(
+        async () => {
+          throw new Error("simulated-download-menu-abort");
+        },
+        { outputDir: path.join(tmpDir, "downloads"), timeoutMs: 30_000 },
+      ),
+      /simulated-download-menu-abort/,
+    );
+
+    // Immediate next blob download must succeed with isTrusted === true
+    const dl = await manager.downloadMedia(
+      async () => {
+        await page.locator("#blob-dl").first().click();
+      },
+      { outputDir: path.join(tmpDir, "downloads"), timeoutMs: 15_000 },
+    );
+    assert.equal(dl.suggestedFilename, "trusted-blob.txt");
+    assert.equal(fs.readFileSync(dl.filePath, "utf8"), "trusted-blob-payload");
+    assert.equal(await page.evaluate(() => window.__dlTrusted), true);
+
+    await manager.finishEgoSpace({ keepTabs: false });
+  } finally {
+    await manager.close().catch(() => {});
+    const b = new EgoBridge(testConfig);
+    try {
+      await b.call("finishSpace", { spaceName: testSpaceName, keep: [] }, { autoLaunch: false });
+    } catch {
+      // ignore
+    } finally {
+      await b.close().catch(() => {});
+    }
   }
 });

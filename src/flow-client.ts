@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import {
   extractAsbToken,
   type CdpDownloadResult,
+  type EgoFinishResult,
   type EgoRuntimeDetails,
   type FlowBrowserManager,
   type PageHealth,
@@ -149,6 +150,25 @@ export interface DownloadAssetError {
   error: string;
 }
 
+export interface SkippedDuplicateDownload {
+  asset: FlowAsset;
+  filePath: string;
+  filename: string;
+  bytes: number;
+  reason: "already_downloaded";
+}
+
+interface DownloadedLedgerEntry {
+  mediaId?: string;
+  asbToken?: string;
+  outputDir: string;
+  quality: DownloadQuality;
+  filePath: string;
+  filename: string;
+  bytes: number;
+  downloadedAt: string;
+}
+
 export interface FlowJobSnapshot {
   jobId: string;
   createdAt: string;
@@ -181,6 +201,7 @@ export interface FlowJobSnapshot {
   elapsedSeconds?: number;
   newAssets?: FlowAsset[];
   downloads?: CdpDownloadResult[];
+  skippedDuplicates?: SkippedDuplicateDownload[];
   downloadErrors?: DownloadAssetError[];
   warning?: string;
   error?: string;
@@ -197,6 +218,7 @@ export interface WatchJobOptions {
   autoDownload?: boolean;
   outputDir?: string;
   downloadQuality?: DownloadQuality;
+  dedupeDownloads?: boolean;
   onProgress?: (info: {
     poll: number;
     elapsedSeconds: number;
@@ -215,6 +237,7 @@ export interface WatchJobResult {
   elapsedSeconds: number;
   newAssets: FlowAsset[];
   downloads: CdpDownloadResult[];
+  skippedDuplicates?: SkippedDuplicateDownload[];
   downloadErrors: DownloadAssetError[];
   warning?: string;
 }
@@ -938,8 +961,8 @@ export class FlowClient {
     if (!fast) await page.waitForTimeout(250);
   }
 
-  // Only use for ordinary UI controls. Keep submission, deletion and file
-  // choosers on Playwright's normal input path. Never retry an ambiguous click.
+  // Only use for ordinary UI controls. Keep submission, deletion, downloads and
+  // file choosers on normal pointer input (real user activation). Never retry an ambiguous click.
   private async tryControlClick(button: Locator): Promise<boolean> {
     if (!(await this.browser.useFastControls(button.page())) || !(await button.isVisible())) return false;
     return button.evaluate((el) => {
@@ -1748,11 +1771,14 @@ export class FlowClient {
         .first();
       await uploadItem.waitFor({ state: "visible", timeout: 5000 });
 
-      const [fileChooser] = await Promise.all([
-        page.waitForEvent("filechooser", { timeout: 10_000 }),
-        uploadItem.click(),
-      ]);
-      await fileChooser.setFiles(absPaths);
+      await this.browser.uploadWithFileChooser(
+        page,
+        async () => {
+          await uploadItem.click();
+        },
+        absPaths,
+        10_000,
+      );
 
       // Wait for new tiles to appear
       const deadline = Date.now() + 45_000;
@@ -1957,11 +1983,14 @@ export class FlowClient {
           .first();
         await uploadBtn.waitFor({ state: "visible", timeout: 6000 });
 
-        const [fileChooser] = await Promise.all([
-          page.waitForEvent("filechooser", { timeout: 10_000 }),
-          uploadBtn.click(),
-        ]);
-        await fileChooser.setFiles(absPath);
+        await this.browser.uploadWithFileChooser(
+          page,
+          async () => {
+            await uploadBtn.click();
+          },
+          absPath,
+          10_000,
+        );
 
         // Wait for either picker to auto-close, attachment count to grow, or uploaded asset to appear & be attachable
         const baseName = path.basename(absPath);
@@ -2223,6 +2252,69 @@ export class FlowClient {
     return finalNew;
   }
 
+  private normalizeLedgerDir(dir: string): string {
+    const resolved = path.resolve(dir);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+
+  private getDownloadLedgerPath(projectId: string): string {
+    const slug = projectId.replace(/[^a-z0-9_-]+/gi, "_").toLowerCase();
+    return path.join(this.browser.config.jobsDir, `downloaded-${slug}.json`);
+  }
+
+  private readDownloadLedger(projectId: string): DownloadedLedgerEntry[] {
+    const filePath = this.getDownloadLedgerPath(projectId);
+    try {
+      if (!fs.existsSync(filePath)) return [];
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      return Array.isArray(parsed) ? (parsed as DownloadedLedgerEntry[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeDownloadLedger(projectId: string, entries: DownloadedLedgerEntry[]): void {
+    try {
+      ensureDir(this.browser.config.jobsDir);
+      const maxAgeMs = 7 * 24 * 60 * 60 * 1000;
+      const now = Date.now();
+      const pruned = entries
+        .filter((e) => {
+          const ts = Date.parse(e.downloadedAt);
+          if (Number.isFinite(ts) && now - ts > maxAgeMs) return false;
+          return Boolean(e.filePath && fs.existsSync(e.filePath));
+        })
+        .slice(-500);
+      fs.writeFileSync(this.getDownloadLedgerPath(projectId), JSON.stringify(pruned, null, 2), "utf8");
+    } catch {
+      // Best-effort dedupe persistence
+    }
+  }
+
+  private findDownloadedLedgerMatch(
+    entries: DownloadedLedgerEntry[],
+    asset: FlowAsset,
+    targetDir: string,
+    quality: DownloadQuality,
+  ): DownloadedLedgerEntry | undefined {
+    const normDir = this.normalizeLedgerDir(targetDir);
+    const mediaId = asset.mediaId?.toLowerCase();
+    const asbToken = extractAsbToken(asset.thumbnailUrl);
+    if (!mediaId && !asbToken) return undefined;
+
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry.quality !== quality) continue;
+      if (this.normalizeLedgerDir(entry.outputDir) !== normDir) continue;
+      const idMatch = Boolean(mediaId && entry.mediaId && entry.mediaId.toLowerCase() === mediaId);
+      const tokenMatch = Boolean(asbToken && entry.asbToken && entry.asbToken === asbToken);
+      if ((idMatch || tokenMatch) && entry.filePath && fs.existsSync(entry.filePath)) {
+        return entry;
+      }
+    }
+    return undefined;
+  }
+
   private async downloadNewAssetsInternal(
     page: Page,
     assets: FlowAsset[],
@@ -2230,12 +2322,46 @@ export class FlowClient {
       expectedType: "image" | "video";
       downloadQuality: DownloadQuality;
       outputDir?: string;
+      projectId?: string;
+      dedupe?: boolean;
+      spacingMs?: number;
     },
-  ): Promise<{ downloads: CdpDownloadResult[]; downloadErrors: DownloadAssetError[] }> {
+  ): Promise<{
+    downloads: CdpDownloadResult[];
+    downloadErrors: DownloadAssetError[];
+    skippedDuplicates: SkippedDuplicateDownload[];
+  }> {
     const downloads: CdpDownloadResult[] = [];
     const downloadErrors: DownloadAssetError[] = [];
+    const skippedDuplicates: SkippedDuplicateDownload[] = [];
+    const targetDir = path.resolve(options.outputDir || this.browser.config.downloadDir);
+    const spacingMs = options.spacingMs ?? 750;
+    const ledger = options.projectId ? this.readDownloadLedger(options.projectId) : [];
+    let ledgerDirty = false;
+    let triggeredCount = 0;
+
     for (const asset of assets) {
       if (asset.isGenerating) continue;
+
+      if (options.dedupe && options.projectId) {
+        const existing = this.findDownloadedLedgerMatch(ledger, asset, targetDir, options.downloadQuality);
+        if (existing) {
+          skippedDuplicates.push({
+            asset,
+            filePath: existing.filePath,
+            filename: existing.filename,
+            bytes: existing.bytes,
+            reason: "already_downloaded",
+          });
+          continue;
+        }
+      }
+
+      if (triggeredCount > 0 && spacingMs > 0) {
+        await page.waitForTimeout(spacingMs);
+      }
+      triggeredCount += 1;
+
       try {
         const dl = await this.downloadAssetInternal(page, {
           type: options.expectedType,
@@ -2246,6 +2372,19 @@ export class FlowClient {
           outputDir: options.outputDir,
         });
         downloads.push(dl);
+        if (options.projectId && (asset.mediaId || extractAsbToken(asset.thumbnailUrl))) {
+          ledger.push({
+            mediaId: asset.mediaId?.toLowerCase(),
+            asbToken: extractAsbToken(asset.thumbnailUrl),
+            outputDir: targetDir,
+            quality: options.downloadQuality,
+            filePath: dl.filePath,
+            filename: dl.filename,
+            bytes: dl.bytes,
+            downloadedAt: new Date().toISOString(),
+          });
+          ledgerDirty = true;
+        }
       } catch (err) {
         downloadErrors.push({
           asset,
@@ -2253,7 +2392,12 @@ export class FlowClient {
         });
       }
     }
-    return { downloads, downloadErrors };
+
+    if (ledgerDirty && options.projectId) {
+      this.writeDownloadLedger(options.projectId, ledger);
+    }
+
+    return { downloads, downloadErrors, skippedDuplicates };
   }
 
   private async waitForNewOutputsInternal(
@@ -2409,14 +2553,16 @@ export class FlowClient {
             newCompleted,
             false,
           );
-          const { downloads, downloadErrors } =
+          const { downloads, downloadErrors, skippedDuplicates } =
             shouldDownload && finalNew.length > 0
               ? await this.downloadNewAssetsInternal(page, finalNew, {
                   expectedType: options.expectedType,
                   downloadQuality,
                   outputDir: options.outputDir,
+                  projectId: options.projectId,
+                  dedupe: options.dedupeDownloads ?? true,
                 })
-              : { downloads: [], downloadErrors: [] };
+              : { downloads: [], downloadErrors: [], skippedDuplicates: [] };
 
           return {
             completed: true,
@@ -2426,6 +2572,7 @@ export class FlowClient {
             elapsedSeconds: Math.round((Date.now() - startedAt) / 1000),
             newAssets: finalNew,
             downloads,
+            skippedDuplicates: skippedDuplicates.length > 0 ? skippedDuplicates : undefined,
             downloadErrors,
             warning: lastErrorToast,
           };
@@ -2442,14 +2589,16 @@ export class FlowClient {
                   false,
                 )
               : [];
-          const { downloads, downloadErrors } =
+          const { downloads, downloadErrors, skippedDuplicates } =
             shouldDownload && finalNew.length > 0
               ? await this.downloadNewAssetsInternal(page, finalNew, {
                   expectedType: options.expectedType,
                   downloadQuality,
                   outputDir: options.outputDir,
+                  projectId: options.projectId,
+                  dedupe: options.dedupeDownloads ?? true,
                 })
-              : { downloads: [], downloadErrors: [] };
+              : { downloads: [], downloadErrors: [], skippedDuplicates: [] };
 
           return {
             completed: finalNew.length > 0,
@@ -2459,6 +2608,7 @@ export class FlowClient {
             elapsedSeconds: Math.round((Date.now() - startedAt) / 1000),
             newAssets: finalNew,
             downloads,
+            skippedDuplicates: skippedDuplicates.length > 0 ? skippedDuplicates : undefined,
             downloadErrors,
             warning: lastErrorToast,
           };
@@ -2512,14 +2662,16 @@ export class FlowClient {
       const partialAll = filterNewAssetsAgainstBaseline(current, options.baseline, options.expectedType, true);
       const partialCompleted = partialAll.filter((a) => !a.isGenerating);
 
-      const { downloads, downloadErrors } =
+      const { downloads, downloadErrors, skippedDuplicates } =
         shouldDownload && partialCompleted.length > 0
           ? await this.downloadNewAssetsInternal(page, partialCompleted, {
               expectedType: options.expectedType,
               downloadQuality,
               outputDir: options.outputDir,
+              projectId: options.projectId,
+              dedupe: options.dedupeDownloads ?? true,
             })
-          : { downloads: [], downloadErrors: [] };
+          : { downloads: [], downloadErrors: [], skippedDuplicates: [] };
 
       return {
         completed: false,
@@ -2529,6 +2681,7 @@ export class FlowClient {
         elapsedSeconds: Math.round((Date.now() - startedAt) / 1000),
         newAssets: partialAll,
         downloads,
+        skippedDuplicates: skippedDuplicates.length > 0 ? skippedDuplicates : undefined,
         downloadErrors,
         warning:
           lastErrorToast ||
@@ -2677,6 +2830,8 @@ export class FlowClient {
               expectedType: "image",
               downloadQuality,
               outputDir: options.outputDir,
+              projectId,
+              dedupe: false,
             })
           : { downloads: [], downloadErrors: [] };
 
@@ -2848,6 +3003,8 @@ export class FlowClient {
               expectedType: "video",
               downloadQuality,
               outputDir: options.outputDir,
+              projectId,
+              dedupe: false,
             })
           : { downloads: [], downloadErrors: [] };
 
@@ -3122,8 +3279,10 @@ export class FlowClient {
             );
           }
 
+          // Always trigger the final download confirmation with real pointer input (isTrusted: true
+          // user activation) rather than synthetic el.click() so Chromium/Ego does not flag or
+          // throttle consecutive blob: downloads.
           const targetSubmenuBtn = submenuPanel.locator('button[role="menuitem"]').nth(picked.index);
-          if (await this.tryControlClick(targetSubmenuBtn)) return;
           try {
             await targetSubmenuBtn.click({ timeout: 2500 });
           } catch {
@@ -3156,6 +3315,22 @@ export class FlowClient {
         title: await page.title().catch(() => ""),
       };
     });
+  }
+
+  async finish(options: { keepTabs?: boolean; spaceName?: string } = {}): Promise<EgoFinishResult> {
+    const activeSpaceName = this.browser.getRuntimeInfo().ego?.spaceName;
+    const requestedSpace = options.spaceName?.trim();
+    const targetingActive = !requestedSpace || requestedSpace === activeSpaceName;
+    return this.browser.withLock(
+      async () =>
+        this.browser.finishEgoSpace({
+          keepTabs: options.keepTabs ?? false,
+          spaceName: requestedSpace,
+          onlyIfAgentOwned: false,
+          closeBridge: targetingActive,
+        }),
+      { skipRescheduleIdle: targetingActive },
+    );
   }
 
   async inspectAvailableOptions(options: { projectId?: string } = {}): Promise<{

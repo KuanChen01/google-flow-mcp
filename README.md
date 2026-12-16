@@ -94,7 +94,7 @@ The watcher checks for new assets every 3 seconds, releasing the shared browser 
 
 | Task | Tools |
 | --- | --- |
-| Connect and inspect the account | `flow_connect`, `flow_status` (pass `includeCredits: true` inside a project) |
+| Connect, inspect, or finish a session | `flow_connect`, `flow_status` (pass `includeCredits: true` inside a project), `flow_finish` |
 | Find and open projects | `flow_list_projects`, `flow_open_project` |
 | Create, rename or permanently delete a project | `flow_create_project`, `flow_rename_project`, `flow_delete_project` |
 | Check options and generate media | `flow_list_options`, `flow_generate_image`, `flow_generate_video` |
@@ -118,6 +118,7 @@ Set environment variables in the server process or add an `env` object next to `
 | `FLOW_EGO_APP_PATH` | Auto-detected | Path to `ego` / `ego.exe` app executable for auto-launch |
 | `FLOW_EGO_SERVER_NAME` | Unset | Optional `--ego-server-name` for multi-instance Ego setups |
 | `FLOW_EGO_AUTO_HANDOFF` | `true` | Automatically call `task.handOff()` on login or human verification gates |
+| `FLOW_EGO_IDLE_RELEASE_SECONDS` | `30` | Seconds of inactivity before releasing Ego's active "Running" state back to normal user ownership while keeping the Flow tab warm (`0` or `off` to disable) |
 | `FLOW_BROWSER_PATH` / `FLOW_CHROME_PATH` | Auto-detected (`ego.exe` -> Chrome -> Edge) | Browser executable path for CDP fallback and headless tests |
 | `FLOW_CDP_HOST` | `127.0.0.1` | CDP browser debugging host |
 | `FLOW_CDP_PORT` | `9333` | Dedicated CDP debugging port |

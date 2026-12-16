@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright-core";
 import { FlowBrowserManager } from "../dist/browser.js";
-import { loadConfig } from "../dist/config.js";
+import { isEgoExecutablePath, loadConfig } from "../dist/config.js";
 import { buildAssetBaseline, FlowClient } from "../dist/flow-client.js";
 
 const origin = "https://flow.google.com";
@@ -10,7 +10,8 @@ const config = { ...loadConfig(), flowUrl: origin + "/", sharedLockEnabled: fals
 let browser;
 
 before(async () => {
-  browser = await chromium.launch({ executablePath: config.chromePath, headless: true });
+  const args = isEgoExecutablePath(config.chromePath) ? [`--ego-server-name=flow-test-acct-${process.pid}`] : [];
+  browser = await chromium.launch({ executablePath: config.chromePath, headless: true, args });
 });
 after(async () => browser?.close());
 

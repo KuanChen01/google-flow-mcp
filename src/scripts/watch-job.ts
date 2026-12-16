@@ -20,6 +20,7 @@ interface CliArgs {
   download?: boolean;
   outputDir?: string;
   quality?: DownloadQuality;
+  dedupe?: boolean;
   quiet: boolean;
   help: boolean;
 }
@@ -55,6 +56,8 @@ Options:
   --no-download         Disable auto-download even if enabled in job file
   --output-dir <dir>    Directory to save downloaded files (implies --download)
   --quality <q>         Download quality: original|1k|2k|4k|8k|720p|1080p|gif
+  --dedupe              Skip assets already downloaded to the same outputDir/quality (default: on)
+  --no-dedupe           Force re-downloading even if already recorded in the project ledger
   --quiet               Suppress progress lines on stderr
   -h, --help            Show this help message
 `;
@@ -86,6 +89,12 @@ function parseArgs(argv: string[]): CliArgs {
         break;
       case "--no-download":
         args.download = false;
+        break;
+      case "--dedupe":
+        args.dedupe = true;
+        break;
+      case "--no-dedupe":
+        args.dedupe = false;
         break;
       case "--job":
         args.job = takeValue(token, i);
@@ -242,21 +251,51 @@ async function main() {
   const downloadQuality: DownloadQuality = args.quality ?? job?.downloadQuality ?? "original";
 
   const config = mergeConfigWithJob(baseConfig, job);
-  const browserManager = new FlowBrowserManager(config);
+  const browserManager = new FlowBrowserManager(config, { enableIdleTimer: false });
   const flow = new FlowClient(browserManager);
+  const releaseWatcherLease = browserManager.acquireWatcherLease({
+    jobId: job?.jobId,
+    projectId,
+  });
 
-  // If invoked standalone without a job snapshot, capture all currently completed tiles as the baseline
-  let baseline = job?.baseline;
-  if (!baseline) {
-    const listed = await flow.listAssets({ projectId });
-    const completedBefore = listed.assets.filter((a) => !a.isGenerating);
-    baseline = buildAssetBaseline(completedBefore, expectedType);
-  }
+  const cleanupBrowserOnExit = async (): Promise<void> => {
+    releaseWatcherLease();
+    if (
+      config.resolvedBackend === "ego" &&
+      config.egoIdleReleaseMs > 0 &&
+      !browserManager.hasActiveWatcherLeases(true) &&
+      !browserManager.isCrossProcessLockHeldByOther()
+    ) {
+      await browserManager
+        .withLock(
+          async () => {
+            if (!browserManager.hasActiveWatcherLeases(true)) {
+              await browserManager.finishEgoSpace({
+                keepTabs: true,
+                onlyIfAgentOwned: true,
+                closeBridge: true,
+              });
+            }
+          },
+          { skipRescheduleIdle: true },
+        )
+        .catch(() => {});
+    }
+    await browserManager.close().catch(() => {});
+  };
 
   let lastLogSig = "";
   let lastLogTime = 0;
 
   try {
+    // If invoked standalone without a job snapshot, capture all currently completed tiles as the baseline
+    let baseline = job?.baseline;
+    if (!baseline) {
+      const listed = await flow.listAssets({ projectId });
+      const completedBefore = listed.assets.filter((a) => !a.isGenerating);
+      baseline = buildAssetBaseline(completedBefore, expectedType);
+    }
+
     const result = await flow.watchGenerationJob({
       projectId,
       projectUrl: job?.projectUrl,
@@ -268,6 +307,7 @@ async function main() {
       autoDownload,
       outputDir,
       downloadQuality,
+      dedupeDownloads: args.dedupe ?? true,
       onProgress: (info) => {
         if (args.quiet) return;
         const sig = `${info.status}:${info.readyCount}/${info.expectedCount}:gen=${info.generatingCount}`;
@@ -295,13 +335,14 @@ async function main() {
       job.elapsedSeconds = result.elapsedSeconds;
       job.newAssets = result.newAssets;
       job.downloads = result.downloads;
+      job.skippedDuplicates = result.skippedDuplicates;
       job.downloadErrors = result.downloadErrors.length > 0 ? result.downloadErrors : undefined;
       job.warning = result.warning;
       persistJobSnapshot(jobFile, job);
     }
 
     const ok = result.completed && !result.timedOut && result.downloadErrors.length === 0;
-    await browserManager.close().catch(() => {});
+    await cleanupBrowserOnExit();
     exitWithJson(finalPayload, ok ? 0 : 1);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -311,7 +352,7 @@ async function main() {
       job.error = message;
       persistJobSnapshot(jobFile, job);
     }
-    await browserManager.close().catch(() => {});
+    await cleanupBrowserOnExit();
     exitWithJson(
       {
         jobId: job?.jobId,

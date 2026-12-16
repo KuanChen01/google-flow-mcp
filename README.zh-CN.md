@@ -94,7 +94,7 @@ node dist/scripts/watch-job.js --job "/absolute/path/to/job.json"
 
 | 用途 | 工具 |
 | --- | --- |
-| 连接和检查账号 | `flow_connect`、`flow_status`（在项目内传入 `includeCredits: true` 可查询剩余点数） |
+| 连接、检查账号与结束空间 | `flow_connect`、`flow_status`（在项目内传入 `includeCredits: true` 可查询剩余点数）、`flow_finish` |
 | 查找和打开项目 | `flow_list_projects`、`flow_open_project` |
 | 新建、重命名或永久删除项目 | `flow_create_project`、`flow_rename_project`、`flow_delete_project` |
 | 查询选项和生成媒体 | `flow_list_options`、`flow_generate_image`、`flow_generate_video` |
@@ -118,6 +118,7 @@ node dist/scripts/watch-job.js --job "/absolute/path/to/job.json"
 | `FLOW_EGO_APP_PATH` | 自动检测 | 自动拉起 `ego lite` 时使用的 `ego.exe` / 应用路径 |
 | `FLOW_EGO_SERVER_NAME` | 未设置 | 多实例场景下的 `--ego-server-name` 参数 |
 | `FLOW_EGO_AUTO_HANDOFF` | `true` | 遇到登录或人机验证时自动 `task.handOff()` 移交控制权 |
+| `FLOW_EGO_IDLE_RELEASE_SECONDS` | `30` | 空闲多少秒后自动退出 Ego 蓝框“运行中”状态并归还为普通 Space（保留热页面，下次毫秒级接管；设 `0` 或 `off` 可关闭） |
 | `FLOW_BROWSER_PATH` / `FLOW_CHROME_PATH` | 自动检测（`ego.exe` -> Chrome -> Edge） | CDP 回退模式和无头测试使用的浏览器路径 |
 | `FLOW_CDP_HOST` | `127.0.0.1` | CDP 浏览器调试地址 |
 | `FLOW_CDP_PORT` | `9333` | CDP 专用调试端口 |

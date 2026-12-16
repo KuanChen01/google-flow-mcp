@@ -163,15 +163,41 @@ function resolveUniqueFilePath(dir: string, filename: string): string {
   return candidate;
 }
 
+interface PendingFileChooserEntry {
+  id: string;
+  pageLabel: string;
+  promise: Promise<EgoFileChooserHandle>;
+  chooser?: EgoFileChooserHandle;
+  consumed: boolean;
+  canceled: boolean;
+  settled: boolean;
+  rejectedError?: Error;
+}
+
+interface PendingDownloadEntry {
+  id: string;
+  pageLabel: string;
+  promise: Promise<EgoDownloadHandle>;
+  canceled: boolean;
+  settled: boolean;
+  rejectedError?: Error;
+}
+
 let activeSpace: EgoTaskSpaceHandle | null = null;
 let activeSpaceMeta: SpaceMeta | null = null;
+const cachedPagesByLabel = new Map<string, EgoPageHandle>();
 const networkEnabledTargets = new Set<string>();
 const pendingBatchByLabel = new Map<string, Set<string>>();
-const pendingFileChoosers = new Map<
-  string,
-  { promise: Promise<EgoFileChooserHandle>; chooser?: EgoFileChooserHandle }
->();
-const pendingDownloads = new Map<string, { promise: Promise<EgoDownloadHandle> }>();
+const pendingFileChoosers = new Map<string, PendingFileChooserEntry>();
+const activeFileChooserByLabel = new Map<string, PendingFileChooserEntry>();
+const pendingDownloads = new Map<string, PendingDownloadEntry>();
+const activeDownloadByLabel = new Map<string, PendingDownloadEntry>();
+
+async function disposeUnconsumedChooser(entry: PendingFileChooserEntry): Promise<void> {
+  if (!entry.chooser || entry.consumed) return;
+  entry.consumed = true;
+  await entry.chooser.setFiles([]).catch(() => {});
+}
 
 async function ensureSpace(params: {
   spaceName: string;
@@ -205,6 +231,9 @@ async function ensureSpace(params: {
       profileId: existing.profileId,
       profileName: existing.profileName,
     };
+    if (!activeSpace || activeSpace.spaceId !== handle.spaceId) {
+      cachedPagesByLabel.clear();
+    }
     activeSpace = handle;
     activeSpaceMeta = meta;
     return { space: handle, meta, created: false, availableProfiles };
@@ -244,6 +273,7 @@ async function ensureSpace(params: {
     profileId,
     profileName,
   };
+  cachedPagesByLabel.clear();
   activeSpace = handle;
   activeSpaceMeta = meta;
   return { space: handle, meta, created: true, availableProfiles };
@@ -257,7 +287,14 @@ function requireSpace(): EgoTaskSpaceHandle {
 }
 
 function getPage(label: string): EgoPageHandle {
-  return requireSpace().page(label);
+  const space = requireSpace();
+  const cached = cachedPagesByLabel.get(label);
+  if (cached && cached.spaceId === space.spaceId) {
+    return cached;
+  }
+  const page = space.page(label);
+  cachedPagesByLabel.set(label, page);
+  return page;
 }
 
 async function ensureNetworkEnabled(page: EgoPageHandle): Promise<void> {
@@ -305,12 +342,116 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
     }
 
     case "finishSpace": {
-      if (!activeSpace) return { finished: false };
-      await activeSpace.finish({ keep: params.keep ?? [] });
-      activeSpace = null;
-      activeSpaceMeta = null;
-      networkEnabledTargets.clear();
-      return { finished: true };
+      const requestedName =
+        typeof params.spaceName === "string" && params.spaceName.trim()
+          ? params.spaceName.trim()
+          : activeSpaceMeta?.spaceName;
+      const keep: "all" | string[] =
+        params.keep === "all" ? "all" : Array.isArray(params.keep) ? params.keep : [];
+      const onlyIfAgentOwned = Boolean(params.onlyIfAgentOwned);
+
+      if (!requestedName) {
+        return { finished: false, reason: "no_active_space" };
+      }
+
+      const spaces = await listTaskSpaces();
+      const existing = spaces.find((s) => s.name === requestedName);
+      const isTargetingActive = !activeSpaceMeta || activeSpaceMeta.spaceName === requestedName;
+
+      if (!existing) {
+        if (isTargetingActive) {
+          activeSpace = null;
+          activeSpaceMeta = null;
+          cachedPagesByLabel.clear();
+          networkEnabledTargets.clear();
+          pendingBatchByLabel.clear();
+        }
+        return {
+          finished: false,
+          reason: "space_not_found",
+          spaceName: requestedName,
+          keep,
+          closed: true,
+          ownership: "closed",
+        };
+      }
+
+      if (onlyIfAgentOwned && existing.ownership !== "agent") {
+        if (isTargetingActive) {
+          activeSpace = null;
+          cachedPagesByLabel.clear();
+          activeSpaceMeta = {
+            spaceId: existing.id,
+            spaceName: existing.name,
+            ownership: existing.ownership,
+            profileId: existing.profileId,
+            profileName: existing.profileName,
+          };
+        }
+        return {
+          finished: false,
+          reason: "not_agent_owned",
+          spaceName: existing.name,
+          spaceId: existing.id,
+          keep,
+          closed: false,
+          ownership: existing.ownership,
+        };
+      }
+
+      if (keep === "all" && existing.ownership === "user") {
+        if (isTargetingActive) {
+          activeSpace = null;
+          cachedPagesByLabel.clear();
+          activeSpaceMeta = {
+            spaceId: existing.id,
+            spaceName: existing.name,
+            ownership: existing.ownership,
+            profileId: existing.profileId,
+            profileName: existing.profileName,
+          };
+        }
+        return {
+          finished: false,
+          reason: "already_user_owned",
+          spaceName: existing.name,
+          spaceId: existing.id,
+          keep,
+          closed: false,
+          ownership: existing.ownership,
+        };
+      }
+
+      let handle: EgoTaskSpaceHandle;
+      if (activeSpace && activeSpaceMeta?.spaceName === existing.name && existing.ownership === "agent") {
+        handle = activeSpace;
+      } else if (existing.ownership === "agent") {
+        handle = await useTaskSpace(existing.name);
+      } else if (existing.ownership === "agentDelegatedToUser") {
+        handle = await takeOverTaskSpace(existing.name);
+      } else {
+        handle = await claimTaskSpace(existing.name);
+      }
+
+      await handle.finish({ keep });
+
+      if (isTargetingActive) {
+        activeSpace = null;
+        activeSpaceMeta = null;
+        cachedPagesByLabel.clear();
+        networkEnabledTargets.clear();
+        pendingBatchByLabel.clear();
+      }
+
+      const after = (await listTaskSpaces().catch(() => [])).find((s) => s.name === existing.name);
+      return {
+        finished: true,
+        spaceName: existing.name,
+        spaceId: existing.id,
+        keep,
+        closed: !after,
+        ownership: after?.ownership ?? "closed",
+      };
     }
 
     case "getFlowTab": {
@@ -333,9 +474,13 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
 
       let page: EgoPageHandle;
       if (chosen) {
-        page = chosen.page;
+        const cached = chosen.label ? cachedPagesByLabel.get(chosen.label) : undefined;
+        page = cached && cached.spaceId === space.spaceId ? cached : chosen.page;
       } else {
         page = await space.newPage();
+      }
+      if (page.label) {
+        cachedPagesByLabel.set(page.label, page);
       }
 
       await ensureNetworkEnabled(page);
@@ -561,11 +706,86 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
     }
 
     case "fileChooser.arm": {
-      const page = getPage(params.pageLabel);
+      const pageLabel = String(params.pageLabel);
+      const page = getPage(pageLabel);
+      const existing = activeFileChooserByLabel.get(pageLabel);
+      if (existing) {
+        if (existing.chooser && !existing.consumed) {
+          await disposeUnconsumedChooser(existing);
+          pendingFileChoosers.delete(existing.id);
+          if (activeFileChooserByLabel.get(pageLabel) === existing) {
+            activeFileChooserByLabel.delete(pageLabel);
+          }
+        } else if (!existing.settled) {
+          const err = new Error("this Page is already waiting for a file chooser") as Error & { code?: string };
+          err.code = "EGO_FILE_CHOOSER_LOCKED";
+          throw err;
+        } else {
+          activeFileChooserByLabel.delete(pageLabel);
+        }
+      }
+
       const id = crypto.randomBytes(8).toString("hex");
-      const promise = page.waitForFileChooser({ timeout: params.timeout ?? 10_000 });
-      promise.catch(() => {});
-      pendingFileChoosers.set(id, { promise });
+      const timeout = Number(params.timeout) || 10_000;
+      let promise: Promise<EgoFileChooserHandle>;
+      try {
+        promise = page.waitForFileChooser({ timeout });
+      } catch (rawErr) {
+        const err = (rawErr instanceof Error ? rawErr : new Error(String(rawErr))) as Error & { code?: string };
+        if (/already waiting for a file chooser/i.test(err.message)) {
+          err.code = "EGO_FILE_CHOOSER_LOCKED";
+        }
+        throw err;
+      }
+
+      const entry: PendingFileChooserEntry = {
+        id,
+        pageLabel,
+        promise,
+        consumed: false,
+        canceled: false,
+        settled: false,
+      };
+      pendingFileChoosers.set(id, entry);
+      activeFileChooserByLabel.set(pageLabel, entry);
+
+      promise.then(
+        async (chooser) => {
+          entry.settled = true;
+          entry.chooser = chooser;
+          if (entry.canceled) {
+            await disposeUnconsumedChooser(entry);
+            pendingFileChoosers.delete(id);
+            if (activeFileChooserByLabel.get(pageLabel) === entry) {
+              activeFileChooserByLabel.delete(pageLabel);
+            }
+          }
+        },
+        (rawErr) => {
+          entry.settled = true;
+          entry.rejectedError = rawErr instanceof Error ? rawErr : new Error(String(rawErr));
+          if (activeFileChooserByLabel.get(pageLabel) === entry) {
+            activeFileChooserByLabel.delete(pageLabel);
+          }
+          if (entry.canceled) {
+            pendingFileChoosers.delete(id);
+          }
+        },
+      );
+
+      // Yield briefly so Ego's async pending.arm (Page.setInterceptFileChooserDialog) finishes before host clicks
+      await new Promise((r) => setTimeout(r, 80));
+      if (entry.rejectedError) {
+        pendingFileChoosers.delete(id);
+        if (activeFileChooserByLabel.get(pageLabel) === entry) {
+          activeFileChooserByLabel.delete(pageLabel);
+        }
+        const err = entry.rejectedError as Error & { code?: string };
+        if (/already waiting for a file chooser/i.test(err.message)) {
+          err.code = "EGO_FILE_CHOOSER_LOCKED";
+        }
+        throw err;
+      }
       return { id };
     }
 
@@ -578,6 +798,9 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
         return { id };
       } catch (err) {
         pendingFileChoosers.delete(id);
+        if (activeFileChooserByLabel.get(entry.pageLabel) === entry) {
+          activeFileChooserByLabel.delete(entry.pageLabel);
+        }
         throw err;
       }
     }
@@ -586,25 +809,106 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
       const id = String(params.id);
       const entry = pendingFileChoosers.get(id);
       if (!entry?.chooser) throw new Error(`FileChooser "${id}" is not ready.`);
+      entry.consumed = true;
       try {
         await entry.chooser.setFiles(params.files);
         return { ok: true };
       } finally {
         pendingFileChoosers.delete(id);
+        if (activeFileChooserByLabel.get(entry.pageLabel) === entry) {
+          activeFileChooserByLabel.delete(entry.pageLabel);
+        }
       }
     }
 
     case "fileChooser.cancel": {
-      pendingFileChoosers.delete(String(params.id));
-      return { ok: true };
+      const id = String(params.id);
+      const entry = pendingFileChoosers.get(id);
+      if (!entry) return { ok: true, stillPending: false };
+      entry.canceled = true;
+      pendingFileChoosers.delete(id);
+      if (entry.chooser && !entry.consumed) {
+        await disposeUnconsumedChooser(entry);
+        if (activeFileChooserByLabel.get(entry.pageLabel) === entry) {
+          activeFileChooserByLabel.delete(entry.pageLabel);
+        }
+        return { ok: true, stillPending: false };
+      }
+      if (entry.settled && activeFileChooserByLabel.get(entry.pageLabel) === entry) {
+        activeFileChooserByLabel.delete(entry.pageLabel);
+      }
+      return { ok: true, stillPending: !entry.settled };
     }
 
     case "download.arm": {
-      const page = getPage(params.pageLabel);
+      const pageLabel = String(params.pageLabel);
+      const page = getPage(pageLabel);
+      const existing = activeDownloadByLabel.get(pageLabel);
+      if (existing && !existing.settled) {
+        const err = new Error("this Page already has an active download wait") as Error & { code?: string };
+        err.code = "EGO_ACTIVE_DOWNLOAD_LOCK";
+        throw err;
+      }
+
       const id = crypto.randomBytes(8).toString("hex");
-      const promise = page.waitForEvent("download", { timeout: params.timeout ?? 120_000 });
-      promise.catch(() => {});
-      pendingDownloads.set(id, { promise });
+      const timeout = Number(params.timeout) || 120_000;
+      let promise: Promise<EgoDownloadHandle>;
+      try {
+        promise = page.waitForEvent("download", { timeout });
+      } catch (rawErr) {
+        const err = (rawErr instanceof Error ? rawErr : new Error(String(rawErr))) as Error & { code?: string };
+        if (/already has an active download wait/i.test(err.message)) {
+          err.code = "EGO_ACTIVE_DOWNLOAD_LOCK";
+        }
+        throw err;
+      }
+
+      const entry: PendingDownloadEntry = {
+        id,
+        pageLabel,
+        promise,
+        canceled: false,
+        settled: false,
+      };
+      pendingDownloads.set(id, entry);
+      activeDownloadByLabel.set(pageLabel, entry);
+
+      promise.then(
+        async (dl) => {
+          entry.settled = true;
+          if (activeDownloadByLabel.get(pageLabel) === entry) {
+            activeDownloadByLabel.delete(pageLabel);
+          }
+          if (entry.canceled) {
+            pendingDownloads.delete(id);
+            await dl.cancel().catch(() => {});
+            await dl.delete().catch(() => {});
+          }
+        },
+        (rawErr) => {
+          entry.settled = true;
+          entry.rejectedError = rawErr instanceof Error ? rawErr : new Error(String(rawErr));
+          if (activeDownloadByLabel.get(pageLabel) === entry) {
+            activeDownloadByLabel.delete(pageLabel);
+          }
+          if (entry.canceled) {
+            pendingDownloads.delete(id);
+          }
+        },
+      );
+
+      await new Promise((r) => setTimeout(r, 50));
+      if (entry.rejectedError) {
+        pendingDownloads.delete(id);
+        if (activeDownloadByLabel.get(pageLabel) === entry) {
+          activeDownloadByLabel.delete(pageLabel);
+        }
+        const err = entry.rejectedError as Error & { code?: string };
+        if (/already has an active download wait/i.test(err.message)) {
+          err.code = "EGO_ACTIVE_DOWNLOAD_LOCK";
+        }
+        throw err;
+      }
       return { id };
     }
 
@@ -614,6 +918,11 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
       if (!entry) throw new Error(`Download handle "${id}" not found.`);
       try {
         const dl = await entry.promise;
+        const preFailure = await dl.failure().catch(() => null);
+        if (preFailure) {
+          await dl.delete().catch(() => {});
+          throw new Error(`Ego download failed/blocked: ${preFailure}`);
+        }
         const suggestedFilename = dl.suggestedFilename() || "";
         const url = dl.url() || "";
         const targetDir = path.resolve(String(params.targetDir));
@@ -622,10 +931,19 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
           ? path.resolve(String(params.outputPath))
           : resolveUniqueFilePath(targetDir, suggestedFilename || `flow-download-${Date.now()}`);
         fs.mkdirSync(path.dirname(finalPath), { recursive: true });
-        await dl.saveAs(finalPath);
+        try {
+          await dl.saveAs(finalPath);
+        } catch (saveErr) {
+          const failure = await dl.failure().catch(() => null);
+          await dl.delete().catch(() => {});
+          if (failure) {
+            throw new Error(`Ego download failed/blocked (${failure}): ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`);
+          }
+          throw saveErr;
+        }
         const failure = await dl.failure().catch(() => null);
         if (failure) {
-          throw new Error(`Ego download failed: ${failure}`);
+          throw new Error(`Ego download failed/blocked: ${failure}`);
         }
         if (!fs.existsSync(finalPath)) {
           throw new Error(`Ego reported download complete, but file not found at ${finalPath}`);
@@ -640,12 +958,22 @@ async function handleMethod(method: string, params: Record<string, any> = {}): P
         };
       } finally {
         pendingDownloads.delete(id);
+        if (entry.settled && activeDownloadByLabel.get(entry.pageLabel) === entry) {
+          activeDownloadByLabel.delete(entry.pageLabel);
+        }
       }
     }
 
     case "download.cancel": {
-      pendingDownloads.delete(String(params.id));
-      return { ok: true };
+      const id = String(params.id);
+      const entry = pendingDownloads.get(id);
+      if (!entry) return { ok: true, stillPending: false };
+      entry.canceled = true;
+      pendingDownloads.delete(id);
+      if (entry.settled && activeDownloadByLabel.get(entry.pageLabel) === entry) {
+        activeDownloadByLabel.delete(entry.pageLabel);
+      }
+      return { ok: true, stillPending: !entry.settled };
     }
 
     default:

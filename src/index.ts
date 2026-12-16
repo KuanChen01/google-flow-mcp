@@ -18,7 +18,8 @@ const server = new McpServer(
   {
     instructions: [
       "Google Flow MCP automates your local Ego browser (preferred, native TaskSpace integration) or fallback Chromium CDP session on https://flow.google.com/.",
-      "In Ego-native mode, Flow runs inside a dedicated Ego TaskSpace (default 'Google Flow') sharing your Ego profile, and automatically hands off control to the user when login or human verification is required.",
+      "In Ego-native mode, Flow runs inside a dedicated Ego TaskSpace (default 'Google Flow') sharing your Ego profile, automatically hands off control when login or human verification is required, and automatically releases the 'Running' state back to normal user ownership (keeping the Flow tab warm) after brief inactivity or when watch-job finishes.",
+      "Do NOT call flow_finish after routine tool calls — idle release happens automatically with zero reload penalty. Call flow_finish only when explicitly asked to close a Flow Space to free memory or clean up an extra Space.",
       "Recommended non-blocking generation workflow (avoids MCP tool timeouts, avoids holding the shared browser lock, and wakes the agent immediately when images/videos finish and download instead of guessing a fixed timer):",
       "1. Call flow_generate_image or flow_generate_video with waitForCompletion=false (and set outputDir / autoDownload=true / downloadQuality as needed).",
       "2. The tool returns jobId, jobFile, and watchCommand.",
@@ -92,6 +93,31 @@ server.tool(
     try {
       const status = await flow.connect({ launch, navigate, waitTimeoutSeconds, backend, spaceName, profile });
       return jsonText(status);
+    } catch (err) {
+      return errorResult(err);
+    }
+  },
+);
+
+server.tool(
+  "flow_finish",
+  "Explicitly finish an Ego TaskSpace to close it and free memory (keepTabs=false, default) or immediately exit Ego's active 'Running' state while keeping the Flow tab warm (keepTabs=true). Routine idle release to normal user ownership already happens automatically, so only call this when explicitly closing or cleaning up a Flow Space.",
+  {
+    keepTabs: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe("When false (default), closes the Ego TaskSpace and its agent-opened tabs to free memory. When true, keeps the Flow tab open and returns the Space to normal user ownership."),
+    spaceName: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Optional Ego TaskSpace name to finish (defaults to the active Flow TaskSpace)."),
+  },
+  async ({ keepTabs, spaceName }) => {
+    try {
+      const res = await flow.finish({ keepTabs, spaceName });
+      return jsonText(res);
     } catch (err) {
       return errorResult(err);
     }
@@ -571,12 +597,39 @@ server.tool(
   },
 );
 
+let shuttingDown = false;
+async function gracefulShutdown(): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    if (
+      config.resolvedBackend === "ego" &&
+      config.egoIdleReleaseMs > 0 &&
+      !browserManager.hasActiveWatcherLeases() &&
+      !browserManager.isCrossProcessLockHeldByOther()
+    ) {
+      await Promise.race([
+        browserManager.releaseEgoSpaceIfIdle().catch(() => null),
+        new Promise((resolve) => setTimeout(resolve, 2500).unref()),
+      ]);
+    }
+    await browserManager.close().catch(() => {});
+  } finally {
+    process.exit(0);
+  }
+}
+
+process.once("SIGINT", () => void gracefulShutdown());
+process.once("SIGTERM", () => void gracefulShutdown());
+process.stdin.once("end", () => void gracefulShutdown());
+
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  const idleSummary = config.egoIdleReleaseMs > 0 ? `${config.egoIdleReleaseMs / 1000}s` : "off";
   const backendSummary =
     config.resolvedBackend === "ego"
-      ? `backend=ego, space="${config.egoSpaceName}", profile=${config.egoProfile || "default"}, egoBrowser=${config.egoBrowserPath}`
+      ? `backend=ego, space="${config.egoSpaceName}", profile=${config.egoProfile || "default"}, idleRelease=${idleSummary}, egoBrowser=${config.egoBrowserPath}`
       : `backend=cdp, browser=${config.browserPath}, cdp=${config.cdpUrl}, proxy=${config.proxyServer || "none"}`;
   console.error(
     `[google-flow-mcp] started (${backendSummary}, flowUrl=${config.flowUrl}, sharedLock=${config.sharedLockEnabled ? config.sharedLockPath : "off"})`,

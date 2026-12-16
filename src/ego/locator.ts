@@ -724,17 +724,21 @@ export class EgoPage implements FlowPage {
       throw new Error(`Unsupported EgoPage event: ${event}`);
     }
     const timeout = options?.timeout ?? 10_000;
-    // Arm the file chooser synchronously inside the worker before returning the awaited promise,
-    // so Promise.all([page.waitForEvent("filechooser"), btn.click()]) has zero race window.
+    // Prefer FlowBrowserManager.uploadWithFileChooser() for strict arm-before-click sequencing.
     const armed = await this.bridge.call<{ id: string }>("fileChooser.arm", {
       pageLabel: this.label,
       timeout,
     });
-    await this.bridge.call(
-      "fileChooser.wait",
-      { id: armed.id },
-      { timeoutMs: timeout + 10_000 },
-    );
+    try {
+      await this.bridge.call(
+        "fileChooser.wait",
+        { id: armed.id },
+        { timeoutMs: timeout + 10_000 },
+      );
+    } catch (err) {
+      await this.bridge.call("fileChooser.cancel", { id: armed.id }, { autoLaunch: false }).catch(() => {});
+      throw err;
+    }
     return {
       setFiles: async (files: string | string[]) => {
         await this.bridge.call("fileChooser.setFiles", { id: armed.id, files }, { timeoutMs: 30_000 });
