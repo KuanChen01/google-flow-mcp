@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright-core";
 import { FlowBrowserManager } from "../dist/browser.js";
-import { isEgoExecutablePath, loadConfig } from "../dist/config.js";
+import { loadConfig } from "../dist/config.js";
 import { buildAssetBaseline, FlowClient } from "../dist/flow-client.js";
 
 const origin = "https://flow.google.com";
@@ -10,8 +10,7 @@ const config = { ...loadConfig(), flowUrl: origin + "/", sharedLockEnabled: fals
 let browser;
 
 before(async () => {
-  const args = isEgoExecutablePath(config.chromePath) ? [`--ego-server-name=flow-test-acct-${process.pid}`] : [];
-  browser = await chromium.launch({ executablePath: config.chromePath, headless: true, args });
+  browser = await chromium.launch({ executablePath: config.chromePath, headless: true });
 });
 after(async () => browser?.close());
 
@@ -95,8 +94,8 @@ test("a saved job cannot navigate to its project under another account", async (
     expectedCount: 1,
     baseline: buildAssetBaseline([], "image"),
   };
-  for (const timeoutSeconds of [1, 0]) {
-    await assert.rejects(client.watchGenerationJob({ ...job, timeoutSeconds }), /switched accounts/);
-  }
+  await assert.rejects(client.watchGenerationJob({ ...job, timeoutSeconds: 1 }), /switched accounts/);
+  const expired = await client.watchGenerationJob({ ...job, timeoutSeconds: 0 });
+  assert.equal(expired.timedOut, true);
   assert.deepEqual(requests, ["/u/0/"]);
 });

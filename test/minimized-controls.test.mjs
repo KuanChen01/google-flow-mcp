@@ -6,13 +6,12 @@ import { after, before, test } from "node:test";
 import { chromium } from "playwright-core";
 import { FlowBrowserManager } from "../dist/browser.js";
 import { FlowClient } from "../dist/flow-client.js";
-import { isEgoExecutablePath, loadConfig } from "../dist/config.js";
+import { loadConfig } from "../dist/config.js";
 
 const config = { ...loadConfig(), sharedLockEnabled: false, fastMinimizedControls: true };
 let browser;
 before(async () => {
-  const args = isEgoExecutablePath(config.chromePath) ? [`--ego-server-name=flow-test-min-${process.pid}`] : [];
-  browser = await chromium.launch({ executablePath: config.chromePath, headless: true, args });
+  browser = await chromium.launch({ executablePath: config.chromePath, headless: true });
 });
 after(async () => browser?.close());
 
@@ -78,12 +77,16 @@ test("preview waits for async radio selection and honors the screenshot option",
     </flow-base-prompt-box></flow-project-shell>
     <div class="cdk-overlay-container" hidden>
       <button role="radio" aria-checked="false" onclick="setTimeout(()=>{this.setAttribute('aria-checked','true');document.querySelector('p').innerText='4 credits'},80)">Image</button>
+      <button id="count-one" role="radio" aria-checked="false" onclick="this.setAttribute('aria-checked','true');document.querySelector('#count-four').setAttribute('aria-checked','false')">x1</button>
+      <button id="count-four" role="radio" aria-checked="true">x4</button>
       <p>20 credits</p>
     </div>`);
   let captures = 0;
   manager.captureScreenshot = async () => { captures++; return "test.png"; };
   const preview = await client.generateImage({ prompt: "New", dryRun: true, dryRunScreenshot: false });
   assert.equal(preview.estimatedCredits, 4);
+  assert.equal(await page.locator("#count-one").getAttribute("aria-checked"), "true");
+  assert.equal(await page.locator("#count-four").getAttribute("aria-checked"), "false");
   assert.equal(preview.screenshotPath, undefined);
   assert.equal(captures, 0);
   assert.equal(await page.locator(".ProseMirror").innerText(), "New");

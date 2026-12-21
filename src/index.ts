@@ -17,13 +17,11 @@ const server = new McpServer(
   },
   {
     instructions: [
-      "Google Flow MCP automates your local Ego browser (preferred, native TaskSpace integration) or fallback Chromium CDP session on https://flow.google.com/.",
-      "In Ego-native mode, Flow runs inside a dedicated Ego TaskSpace (default 'Google Flow') sharing your Ego profile, automatically hands off control when login or human verification is required, and automatically releases the 'Running' state back to normal user ownership (keeping the Flow tab warm) after brief inactivity or when watch-job finishes.",
-      "Do NOT call flow_finish after routine tool calls — idle release happens automatically with zero reload penalty. Call flow_finish only when explicitly asked to close a Flow Space to free memory or clean up an extra Space.",
+      "Google Flow MCP automates a dedicated local Chrome/Edge Chromium CDP session on https://flow.google.com/ using your signed-in Flow account.",
       "Recommended non-blocking generation workflow (avoids MCP tool timeouts, avoids holding the shared browser lock, and wakes the agent immediately when images/videos finish and download instead of guessing a fixed timer):",
       "1. Call flow_generate_image or flow_generate_video with waitForCompletion=false (and set outputDir / autoDownload=true / downloadQuality as needed).",
       "2. The tool returns jobId, jobFile, and watchCommand.",
-      "3. Run watchCommand as a background shell task (e.g. WaitMsBeforeAsync=500) and wait for task completion. watch-job polls Flow without hogging the lock, automatically retries transient download timeouts, downloads finished outputs immediately with sanitized filenames and stage timings, prints the final JSON result (with exact file paths), and exits.",
+      "3. Run watchCommand as a background shell task (e.g. WaitMsBeforeAsync=500) and wait for task completion. watch-job polls Flow without hogging the lock, retries transient download timeouts, then reports expected, generated, and usable local counts and paths. An incomplete batch exits nonzero. Re-watch the original job rather than automatically resubmitting.",
       "Concurrent multi-prompt batching inside the same project IS supported: submit multiple flow_generate_image / flow_generate_video calls back-to-back with waitForCompletion=false (each submission is automatically assigned a wave slot / tracked ID in the per-project queue so concurrent jobs claim only their own outputs into their own outputDir without waiting for slower siblings). When watching multiple concurrent jobs in the same project, prefer passing all job files to ONE watch-job command (`node .../watch-job.js --job \"<job1>\" --job \"<job2>\" ...`) to avoid duplicate browser workers and lock contention (parallel watch-job processes also coordinate safely via the shared project queue). Avoid manually deleting/moving in-flight tiles or submitting unrelated manual generations in the browser while a batch wave is running.",
     ].join("\n"),
   },
@@ -55,13 +53,13 @@ function errorResult(err: unknown) {
 
 server.tool(
   "flow_connect",
-  "Connect to (or launch) your local Ego browser TaskSpace (preferred) or fallback Chromium CDP browser running Google Flow, wait for SPA hydration, and return connection, browser backend, and verified login status.",
+  "Connect to (or launch) the dedicated local Chrome/Edge CDP browser running Google Flow, wait for SPA hydration, and return connection and verified login status.",
   {
     launch: z
       .boolean()
       .optional()
       .default(true)
-      .describe("Create the dedicated Ego TaskSpace / launch Ego (or fallback CDP browser) if not yet running."),
+      .describe("Launch the dedicated CDP browser if not yet running."),
     navigate: z
       .boolean()
       .optional()
@@ -75,50 +73,11 @@ server.tool(
       .optional()
       .default(25)
       .describe("Seconds to wait for Flow page hydration before reporting login/ready status."),
-    backend: z
-      .enum(["auto", "ego", "cdp"])
-      .optional()
-      .describe("Optional backend override: 'ego' (Ego native TaskSpace, default when installed), 'cdp' (Chromium CDP, preferring ego.exe -> Chrome -> Edge), or 'auto'."),
-    spaceName: z
-      .string()
-      .min(1)
-      .optional()
-      .describe("Optional Ego TaskSpace name to create or reuse (defaults to FLOW_EGO_SPACE or 'Google Flow')."),
-    profile: z
-      .string()
-      .min(1)
-      .optional()
-      .describe("Optional Ego browser profile ID or display name (e.g. 'Profile 2' or 'Work') used when creating the TaskSpace."),
   },
-  async ({ launch, navigate, waitTimeoutSeconds, backend, spaceName, profile }) => {
+  async ({ launch, navigate, waitTimeoutSeconds }) => {
     try {
-      const status = await flow.connect({ launch, navigate, waitTimeoutSeconds, backend, spaceName, profile });
+      const status = await flow.connect({ launch, navigate, waitTimeoutSeconds });
       return jsonText(status);
-    } catch (err) {
-      return errorResult(err);
-    }
-  },
-);
-
-server.tool(
-  "flow_finish",
-  "Explicitly finish an Ego TaskSpace to close it and free memory (keepTabs=false, default) or immediately exit Ego's active 'Running' state while keeping the Flow tab warm (keepTabs=true). Routine idle release to normal user ownership already happens automatically, so only call this when explicitly closing or cleaning up a Flow Space.",
-  {
-    keepTabs: z
-      .boolean()
-      .optional()
-      .default(false)
-      .describe("When false (default), closes the Ego TaskSpace and its agent-opened tabs to free memory. When true, keeps the Flow tab open and returns the Space to normal user ownership."),
-    spaceName: z
-      .string()
-      .min(1)
-      .optional()
-      .describe("Optional Ego TaskSpace name to finish (defaults to the active Flow TaskSpace)."),
-  },
-  async ({ keepTabs, spaceName }) => {
-    try {
-      const res = await flow.finish({ keepTabs, spaceName });
-      return jsonText(res);
     } catch (err) {
       return errorResult(err);
     }
@@ -431,7 +390,7 @@ server.tool(
       .enum(["low", "medium", "high", "低", "中", "高"])
       .optional()
       .describe("Reasoning/thinking depth for supported image models."),
-    count: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]).optional().describe("Number of output images (1-4)."),
+    count: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]).optional().describe("Number of output images (1-4; default 1)."),
     referenceFiles: z
       .array(z.string())
       .optional()
@@ -495,7 +454,7 @@ server.tool(
       .max(30)
       .optional()
       .describe("Target duration in seconds (for models with a duration slider such as Omni 1.2 Flash)."),
-    count: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]).optional().describe("Number of output videos (1-4)."),
+    count: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]).optional().describe("Number of output videos (1-4; default 1)."),
     startFrameFile: z.string().optional().describe("Local image file path for the Start frame (Frames mode)."),
     startFrameAssetTitle: z.string().optional().describe("Existing project asset title for the Start frame (Frames mode)."),
     endFrameFile: z.string().optional().describe("Local image file path for the End frame (Frames mode)."),
@@ -569,7 +528,7 @@ server.tool(
 
 server.tool(
   "flow_screenshot",
-  "Capture a fast screenshot of the current Google Flow browser tab (via Ego native screenshot or CDP) for debugging or visual verification.",
+  "Capture a fast screenshot of the current Google Flow browser tab (via CDP) for debugging or visual verification.",
   {
     outputPath: z.string().optional().describe("Optional destination PNG path."),
     fullPage: z.boolean().optional().default(false).describe("Capture full scrollable page instead of viewport."),
@@ -603,17 +562,6 @@ async function gracefulShutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   try {
-    if (
-      config.resolvedBackend === "ego" &&
-      config.egoIdleReleaseMs > 0 &&
-      !browserManager.hasActiveWatcherLeases() &&
-      !browserManager.isCrossProcessLockHeldByOther()
-    ) {
-      await Promise.race([
-        browserManager.releaseEgoSpaceIfIdle().catch(() => null),
-        new Promise((resolve) => setTimeout(resolve, 2500).unref()),
-      ]);
-    }
     await browserManager.close().catch(() => {});
   } finally {
     process.exit(0);
@@ -627,13 +575,8 @@ process.stdin.once("end", () => void gracefulShutdown());
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  const idleSummary = config.egoIdleReleaseMs > 0 ? `${config.egoIdleReleaseMs / 1000}s` : "off";
-  const backendSummary =
-    config.resolvedBackend === "ego"
-      ? `backend=ego, space="${config.egoSpaceName}", profile=${config.egoProfile || "default"}, idleRelease=${idleSummary}, egoBrowser=${config.egoBrowserPath}`
-      : `backend=cdp, browser=${config.browserPath}, cdp=${config.cdpUrl}, proxy=${config.proxyServer || "none"}`;
   console.error(
-    `[google-flow-mcp] started (${backendSummary}, flowUrl=${config.flowUrl}, sharedLock=${config.sharedLockEnabled ? config.sharedLockPath : "off"})`,
+    `[google-flow-mcp] started (browser=${config.browserPath}, cdp=${config.cdpUrl}, proxy=${config.proxyServer || "none"}, flowUrl=${config.flowUrl}, sharedLock=${config.sharedLockEnabled ? config.sharedLockPath : "off"})`,
   );
 }
 

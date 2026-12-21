@@ -15,5 +15,3 @@ downloads/
 debug/
 jobs/
 flow-cdp-*.lock
-flow-ego-*.lock
-*.lock.watchers/

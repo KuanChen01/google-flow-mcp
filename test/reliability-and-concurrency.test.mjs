@@ -30,7 +30,7 @@ test("sanitizeDownloadFilename strips truncation ellipses and illegal chars whil
     "日出时分_蓝色小渔船_1234abcd.jpg",
   );
   assert.equal(sanitizeDownloadFilename("foo...bar.png"), "foo_bar.png");
-  assert.equal(sanitizeDownloadFilename("ego-test-sample.txt"), "ego-test-sample.txt");
+  assert.equal(sanitizeDownloadFilename("flow-test-sample.txt"), "flow-test-sample.txt");
   assert.equal(sanitizeDownloadFilename("a<>:\"/\\|?*\u200Bb.webp"), "a_b.webp");
   assert.equal(sanitizeDownloadFilename("CON.jpg"), "CON_asset.jpg");
   assert.match(sanitizeDownloadFilename("…....jpg"), /^flow-asset-\d+\.jpg$/);
@@ -52,7 +52,7 @@ test("downloadAssetWithMetaInternal retries transient timeouts, records timings,
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
   const cfg = { ...loadConfig(), sharedLockEnabled: false, jobsDir: tmpDir, downloadDir: tmpDir };
-  const manager = new FlowBrowserManager(cfg, { enableIdleTimer: false });
+  const manager = new FlowBrowserManager(cfg);
   const client = new FlowClient(manager);
 
   const waits = [];
@@ -126,7 +126,7 @@ test("downloadAssetWithMetaInternal retries transient timeouts, records timings,
 
 test("locateAssetTileInternal does not trigger video mediaId reload when downloading images", async () => {
   const cfg = { ...loadConfig(), sharedLockEnabled: false };
-  const manager = new FlowBrowserManager(cfg, { enableIdleTimer: false });
+  const manager = new FlowBrowserManager(cfg);
   const client = new FlowClient(manager);
 
   const readCalls = [];
@@ -409,7 +409,7 @@ test("watchGenerationJobs resolves and downloads multiple concurrent jobs into d
   writeProjectQueueState(jobsDir, q);
 
   const cfg = { ...loadConfig(), sharedLockEnabled: false, jobsDir, downloadDir: tmpDir };
-  const manager = new FlowBrowserManager(cfg, { enableIdleTimer: false });
+  const manager = new FlowBrowserManager(cfg);
   const client = new FlowClient(manager);
 
   const fakePage = {

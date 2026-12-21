@@ -1,17 +1,17 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import type { Locator, Page } from "playwright-core";
 import {
   extractAsbToken,
   type CdpDownloadResult,
   type DownloadTimings,
-  type EgoFinishResult,
-  type EgoRuntimeDetails,
   type FlowBrowserManager,
   type PageHealth,
 } from "./browser.js";
-import { ensureDir, type BrowserBackend, type ResolvedBackend } from "./config.js";
+import { ensureDir } from "./config.js";
 import {
   buildAssetBaselineSnapshot,
   filterAssetsAboveBaseline,
@@ -23,7 +23,6 @@ import {
   type AssetBaselineSnapshot,
   type JobResolutionResult,
 } from "./job-queue.js";
-import type { FlowLocator as Locator, FlowPage as Page } from "./page-types.js";
 
 export type { AssetBaselineSnapshot };
 
@@ -45,11 +44,9 @@ export interface FlowCreditsInfo {
 export interface FlowStatus {
   connected: boolean;
   loggedIn: boolean;
-  backend: ResolvedBackend;
   browserName: string;
   account?: string;
-  ego?: EgoRuntimeDetails;
-  cdpUrl?: string;
+  cdpUrl: string;
   proxyServer?: string;
   sharedLockEnabled?: boolean;
   sharedLockPath?: string;
@@ -179,7 +176,7 @@ interface DownloadedLedgerEntry {
 export interface FlowJobSnapshot {
   jobId: string;
   createdAt: string;
-  status: "pending" | "completed" | "timeout" | "error";
+  status: "pending" | "completed" | "partial" | "timeout" | "error";
   projectId: string;
   projectUrl: string;
   expectedType: "image" | "video";
@@ -195,11 +192,6 @@ export interface FlowJobSnapshot {
   trackedMediaIds?: string[];
   promptSnippet?: string;
   connection: {
-    backend?: ResolvedBackend;
-    egoSpaceName?: string;
-    egoProfile?: string;
-    egoServerName?: string;
-    egoBrowserPath?: string;
     cdpHost: string;
     cdpPort: number;
     downloadDir: string;
@@ -211,6 +203,9 @@ export interface FlowJobSnapshot {
   composerSummary?: string;
   completedAt?: string;
   elapsedSeconds?: number;
+  generatedCount?: number;
+  localAvailableCount?: number;
+  watchedExpectedCount?: number;
   attributionMode?: JobResolutionResult["attributionMode"];
   timings?: {
     settleMs?: number;
@@ -243,6 +238,7 @@ export interface WatchJobOptions {
   dedupeDownloads?: boolean;
   downloadRetries?: number;
   downloadTimeoutSeconds?: number;
+  knownAssets?: FlowAsset[];
   onProgress?: (info: {
     poll: number;
     elapsedSeconds: number;
@@ -254,8 +250,16 @@ export interface WatchJobOptions {
   }) => void;
 }
 
-export interface WatchJobResult {
+interface DeliveryCounts {
+  expectedCount: number;
+  generatedCount: number;
+  localAvailableCount: number;
+  downloadRequested: boolean;
+}
+
+export interface WatchJobResult extends DeliveryCounts {
   jobId?: string;
+  status: "completed" | "partial" | "timeout" | "error";
   completed: boolean;
   timedOut: boolean;
   projectId: string;
@@ -273,7 +277,9 @@ export interface WatchJobResult {
   warning?: string;
 }
 
-export interface GenerationResult {
+export interface GenerationResult extends Partial<DeliveryCounts> {
+  completed?: boolean;
+  timedOut?: boolean;
   submitted: boolean;
   dryRun: boolean;
   nextAction?: string;
@@ -389,6 +395,56 @@ function buildWatchNextAction(params: {
   return `REQUIRED: Do NOT call schedule/timer to blindly wait. Immediately invoke run_command with CommandLine set to watchCommand (WaitMsBeforeAsync=500, NotificationTimeoutSeconds=${notifySec}) and end your turn — or append --output-dir "<local_dir>" to watchCommand to also auto-download finished ${plural} before wakeup. watch-job polls Google Flow every 3s without holding the browser lock, prints the final JSON as soon as generation completes, and exits immediately to wake you up.`;
 }
 
+function uniqueReadyAssets(assets: FlowAsset[], expectedCount: number): FlowAsset[] {
+  const seen = new Set<string>();
+  const matched: FlowAsset[] = [];
+  for (const asset of assets) {
+    if (asset.isGenerating) continue;
+    const identities = [
+      asset.mediaId && `id:${asset.mediaId.toLowerCase()}`,
+      asset.thumbnailUrl && `thumb:${extractAsbToken(asset.thumbnailUrl) || asset.thumbnailUrl}`,
+    ].filter((id): id is string => Boolean(id));
+    const keys = identities.length ? identities : [`index:${asset.index}`];
+    if (keys.some((id) => seen.has(id))) continue;
+    for (const id of keys) seen.add(id);
+    matched.push(asset);
+    if (matched.length >= expectedCount) break;
+  }
+  return matched;
+}
+
+function availableFileCount(files: Array<{ filePath: string; bytes: number }>): number {
+  const unique = new Set<string>();
+  for (const file of files) {
+    const resolved = path.resolve(file.filePath);
+    try {
+      const stat = fs.statSync(resolved);
+      if (stat.isFile() && stat.size > 0 && stat.size === file.bytes) {
+        unique.add(process.platform === "win32" ? resolved.toLowerCase() : resolved);
+      }
+    } catch {
+      // A stale or inaccessible ledger path is not a delivered output.
+    }
+  }
+  return unique.size;
+}
+
+async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+      work(),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export class FlowClient {
   constructor(public readonly browser: FlowBrowserManager) {}
 
@@ -397,19 +453,9 @@ export class FlowClient {
       launch?: boolean;
       navigate?: boolean;
       waitTimeoutSeconds?: number;
-      backend?: BrowserBackend;
-      spaceName?: string;
-      profile?: string;
     } = {},
   ): Promise<FlowStatus> {
     return this.browser.withLock(async () => {
-      if (options.backend !== undefined || options.spaceName !== undefined || options.profile !== undefined) {
-        this.browser.configureSession({
-          backend: options.backend,
-          spaceName: options.spaceName,
-          profile: options.profile,
-        });
-      }
       const page = await this.browser.getFlowPage({
         autoLaunch: options.launch ?? true,
         navigate: options.navigate ?? true,
@@ -475,12 +521,10 @@ export class FlowClient {
     return {
       connected: true,
       loggedIn: health.loggedIn,
-      backend: runtime.backend,
       browserName: runtime.browserName,
       account: health.accountLabel,
-      ego: runtime.ego,
       cdpUrl: runtime.cdpUrl,
-      proxyServer: runtime.backend === "cdp" ? this.browser.config.proxyServer : undefined,
+      proxyServer: this.browser.config.proxyServer,
       sharedLockEnabled: this.browser.config.sharedLockEnabled,
       sharedLockPath: this.browser.config.sharedLockEnabled ? this.browser.config.sharedLockPath : undefined,
       health,
@@ -652,8 +696,10 @@ export class FlowClient {
 
   private async openProjectInternal(
     page: Page,
-    options: { projectId?: string; url?: string; title?: string },
+    options: { projectId?: string; url?: string; title?: string; signal?: AbortSignal },
   ): Promise<{ id: string; title?: string; url: string }> {
+    const { signal } = options;
+    signal?.throwIfAborted();
     let targetId = options.projectId?.trim();
     if (!targetId && options.url) {
       targetId = extractProjectId(options.url);
@@ -689,7 +735,9 @@ export class FlowClient {
         // Try the SPA back button first for speed, then fall back to direct navigation.
         const backBtn = page.locator('button.back-button:has-text("arrow_back")').first();
         if (await backBtn.isVisible().catch(() => false)) {
+          signal?.throwIfAborted();
           await backBtn.click().catch(() => {});
+          signal?.throwIfAborted();
           await page.waitForURL(atProject, { timeout: 6000 }).catch(() => {});
         }
       } else {
@@ -698,22 +746,28 @@ export class FlowClient {
         if (await cardLink.isVisible().catch(() => false)) {
           const href = await cardLink.evaluate((a) => (a as HTMLAnchorElement).href);
           if (isProjectRootUrl(href, targetId) && flowAccountPath(href) === flowAccountPath(startUrl)) {
+            signal?.throwIfAborted();
             await cardLink.click();
+            signal?.throwIfAborted();
             await page.waitForURL(atProject, { timeout: 25_000 });
           }
         }
       }
       if (!isProjectRootUrl(page.url(), targetId) || flowAccountPath(page.url()) !== flowAccountPath(startUrl)) {
+        signal?.throwIfAborted();
         await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
       }
     }
 
+    signal?.throwIfAborted();
     await page
       .locator("flow-project-nav-list:visible, flow-base-prompt-box:visible")
       .first()
       .waitFor({ state: "visible", timeout: 25_000 });
     await page.waitForTimeout(800);
-    await this.browser.assertReady(page);
+    signal?.throwIfAborted();
+    // A watcher verifies readiness on its own next read: avoid any stale poll from this helper after expiry.
+    if (!signal) await this.browser.assertReady(page);
     assertSameFlowAccount(startUrl, page.url());
     if (!isProjectRootUrl(page.url(), targetId)) {
       throw new Error(`Google Flow did not open the requested project ${targetId}.`);
@@ -1019,6 +1073,20 @@ export class FlowClient {
     }
   }
 
+  private async selectOutputCount(page: Page, count?: number): Promise<void> {
+    const buttons = page.locator('.cdk-overlay-container button[role="radio"]:visible');
+    const anyCount = buttons.filter({ hasText: /^(?:x|×)\s*[1-4]$/i }).first();
+    if (count === undefined && !(await anyCount.isVisible())) return; // Some views have no count setting.
+    const expected = count ?? 1;
+    const pattern = new RegExp(`^(?:x|×)\\s*${expected}$`, "i");
+    await this.clickOverlayRadio(page, pattern, `x${expected}`);
+    await buttons
+      .filter({ hasText: pattern })
+      .and(page.locator('[aria-checked="true"]'))
+      .first()
+      .waitFor({ state: "visible", timeout: 3000 });
+  }
+
   private async selectModelInPopover(page: Page, modelQuery: string): Promise<string> {
     const modelBtn = page
       .locator('.cdk-overlay-container button[aria-haspopup="menu"]:not(.aspect-ratio-menu-trigger)')
@@ -1143,6 +1211,7 @@ export class FlowClient {
   private async switchProjectTabInternal(
     page: Page,
     tab: "all" | "image" | "video" | "uploads",
+    signal?: AbortSignal,
   ): Promise<void> {
     const iconMap: Record<typeof tab, string> = {
       all: "dashboard",
@@ -1155,7 +1224,10 @@ export class FlowClient {
     if (await btn.isVisible().catch(() => false)) {
       if (await this.browser.useFastControls(page) &&
           await btn.evaluate((el) => el.matches('.mdc-list-item--activated, [aria-selected="true"]'))) return;
-      await this.clickControl(btn);
+      signal?.throwIfAborted();
+      // Use one awaited browser operation in the watcher; don't run a fall-back click after it expires.
+      if (signal) await btn.click({ timeout: 2500 });
+      else await this.clickControl(btn);
       await page.waitForTimeout(500);
     }
   }
@@ -1203,7 +1275,6 @@ export class FlowClient {
       });
     });
 
-    await this.browser.syncNetworkObservations(page);
     return rawAssets.map((a) => ({
       ...a,
       mediaId: a.mediaId || this.browser.getCachedMediaId(a.thumbnailUrl),
@@ -2250,21 +2321,13 @@ export class FlowClient {
       waveBaseline: registered.wave.baseline,
       trackedMediaIds: registered.job.trackedMediaIds,
       promptSnippet: registered.job.promptSnippet,
-      connection: (() => {
-        const runtime = this.browser.getRuntimeInfo();
-        return {
-          backend: runtime.backend,
-          egoSpaceName: runtime.ego?.spaceName,
-          egoProfile: runtime.ego?.profileId || this.browser.config.egoProfile,
-          egoServerName: this.browser.config.egoServerName,
-          egoBrowserPath: this.browser.config.egoBrowserPath,
-          cdpHost: this.browser.config.cdpHost,
-          cdpPort: this.browser.config.cdpPort,
-          downloadDir: this.browser.config.downloadDir,
-          sharedLockEnabled: this.browser.config.sharedLockEnabled,
-          sharedLockPath: this.browser.config.sharedLockPath,
-        };
-      })(),
+      connection: {
+        cdpHost: this.browser.config.cdpHost,
+        cdpPort: this.browser.config.cdpPort,
+        downloadDir: this.browser.config.downloadDir,
+        sharedLockEnabled: this.browser.config.sharedLockEnabled,
+        sharedLockPath: this.browser.config.sharedLockPath,
+      },
       estimatedCredits: params.estimatedCredits,
       estimatedCreditsText: params.estimatedCreditsText,
       composerSummary: params.composerSummary,
@@ -2290,10 +2353,14 @@ export class FlowClient {
       initialNew: FlowAsset[];
       resolveVideoMediaIds: boolean;
       requireGlobalIdle?: boolean;
+      signal?: AbortSignal;
+      maxSettleMs?: number;
     },
   ): Promise<{ assets: FlowAsset[]; settleMs: number }> {
-    const settleStartedAt = Date.now();
-    const settleDeadline = settleStartedAt + 4000;
+    const settleStartedAt = performance.now();
+    const maxSettleMs = Math.min(4000, options.maxSettleMs ?? 4000);
+    const settleDeadline = settleStartedAt + maxSettleMs;
+    const observe = <T>(work: () => Promise<T>) => (options.signal ? abortable(work, options.signal) : work());
     const requireGlobalIdle = options.requireGlobalIdle ?? false;
     const targetIds = new Set(
       options.initialNew.map((a) => a.mediaId?.toLowerCase()).filter((v): v is string => Boolean(v)),
@@ -2303,9 +2370,12 @@ export class FlowClient {
     );
 
     let finalNew: FlowAsset[] = options.initialNew;
-    await page.waitForTimeout(900);
-    while (Date.now() < settleDeadline) {
-      const settled = await this.readAssetsInternal(page, { resolveVideoMediaIds: options.resolveVideoMediaIds });
+    if (maxSettleMs < 900) return { assets: finalNew, settleMs: 0 };
+    await observe(() => page.waitForTimeout(900));
+    while (performance.now() < settleDeadline) {
+      const settled = await observe(() =>
+        this.readAssetsInternal(page, { resolveVideoMediaIds: options.resolveVideoMediaIds }),
+      );
       const stillGen = settled.some((a) => a.isGenerating);
 
       let candidates: FlowAsset[];
@@ -2327,31 +2397,33 @@ export class FlowClient {
 
       const idleOk = !requireGlobalIdle || !stillGen;
       if (idleOk && candidates.length > 0) {
-        const allTilesReady = await page
-          .evaluate((indices) => {
-            const tiles = Array.from(document.querySelectorAll("flow-video-tile, flow-image-tile"));
-            return indices.every((idx) => {
-              const t = tiles[idx];
-              if (!t) return false;
-              const hasMenu = Boolean(
-                t.querySelector('button[aria-label="更多选项"], button[aria-label*="More" i], button.mat-mdc-menu-trigger'),
-              );
-              if (!hasMenu) return false;
-              if (t.tagName.toLowerCase() === "flow-image-tile") {
-                const img = t.querySelector("img") as HTMLImageElement | null;
-                return Boolean(img && img.src && img.complete && img.naturalWidth > 0);
-              }
-              return true;
-            });
-          }, finalNew.map((a) => a.index))
-          .catch(() => false);
+        const allTilesReady = await observe(() =>
+          page
+            .evaluate((indices) => {
+              const tiles = Array.from(document.querySelectorAll("flow-video-tile, flow-image-tile"));
+              return indices.every((idx) => {
+                const t = tiles[idx];
+                if (!t) return false;
+                const hasMenu = Boolean(
+                  t.querySelector('button[aria-label="更多选项"], button[aria-label*="More" i], button.mat-mdc-menu-trigger'),
+                );
+                if (!hasMenu) return false;
+                if (t.tagName.toLowerCase() === "flow-image-tile") {
+                  const img = t.querySelector("img") as HTMLImageElement | null;
+                  return Boolean(img && img.src && img.complete && img.naturalWidth > 0);
+                }
+                return true;
+              });
+            }, finalNew.map((a) => a.index))
+            .catch(() => false),
+        );
         if (allTilesReady) {
           break;
         }
       }
-      await page.waitForTimeout(350);
+      await observe(() => page.waitForTimeout(Math.max(0, Math.min(350, settleDeadline - performance.now()))));
     }
-    return { assets: finalNew, settleMs: Date.now() - settleStartedAt };
+    return { assets: finalNew, settleMs: Math.round(performance.now() - settleStartedAt) };
   }
 
   private normalizeLedgerDir(dir: string): string {
@@ -2406,11 +2478,11 @@ export class FlowClient {
 
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i];
-      if (entry.quality !== quality) continue;
+      if (!entry || entry.quality !== quality || typeof entry.outputDir !== "string") continue;
       if (this.normalizeLedgerDir(entry.outputDir) !== normDir) continue;
       const idMatch = Boolean(mediaId && entry.mediaId && entry.mediaId.toLowerCase() === mediaId);
       const tokenMatch = Boolean(asbToken && entry.asbToken && entry.asbToken === asbToken);
-      if ((idMatch || tokenMatch) && entry.filePath && fs.existsSync(entry.filePath)) {
+      if ((idMatch || tokenMatch) && entry.filePath && availableFileCount([entry]) === 1) {
         return entry;
       }
     }
@@ -2512,68 +2584,76 @@ export class FlowClient {
   private async waitForNewOutputsInternal(
     page: Page,
     before: FlowAsset[],
-    options: {
-      expectedType: "image" | "video";
-      expectedCount: number;
-      timeoutSeconds: number;
-    },
-  ): Promise<{ newAssets: FlowAsset[]; warning?: string }> {
+    options: { expectedType: "image" | "video"; expectedCount: number; timeoutSeconds: number },
+  ): Promise<{ newAssets: FlowAsset[]; timedOut: boolean; warning?: string }> {
     const baseline = buildAssetBaseline(before, options.expectedType);
-    const deadline = Date.now() + options.timeoutSeconds * 1000;
+    const startedAt = performance.now();
+    const deadline = startedAt + options.timeoutSeconds * 1000;
+    const signal = AbortSignal.timeout(Math.ceil(Math.max(0, options.timeoutSeconds * 1000)));
+    const observe = <T>(work: () => Promise<T>) => abortable(work, signal);
+    let newAssets: FlowAsset[] = [];
     let sawGenerating = false;
+    let idlePolls = 0;
     let lastErrorToast: string | undefined;
 
-    while (Date.now() < deadline) {
-      await page.waitForTimeout(2500);
+    try {
+      while (performance.now() < deadline) {
+        await delay(Math.max(0, Math.min(2500, deadline - performance.now())), undefined, { signal });
+        const health = await observe(() => this.browser.inspectHealth(page, { signal }));
+        if (health.state === "needs_human_verification" || health.state === "needs_login") {
+          throw new Error(`[${health.state}] ${health.reason}`);
+        }
+        if (health.state === "loading") continue;
+        if (health.state !== "ready") {
+          throw new Error(`[${health.state}] ${health.reason || "Google Flow not ready."}`);
+        }
 
-      // Check auth / human verification gate (never bypass!)
-      const health = await this.browser.inspectHealth(page);
-      if (health.state === "needs_human_verification" || health.state === "needs_login") {
-        throw new Error(`[${health.state}] ${health.reason}`);
+        lastErrorToast = (await observe(() => this.readRecentErrorToastInternal(page))) || lastErrorToast;
+        const current = await observe(() => this.readAssetsInternal(page, { resolveVideoMediaIds: false }));
+        const anyGenerating = current.some((a) => a.type === options.expectedType && a.isGenerating);
+        sawGenerating ||= anyGenerating;
+        idlePolls = anyGenerating ? 0 : idlePolls + 1;
+        const ready = uniqueReadyAssets(
+          filterNewAssetsAgainstBaseline(current, baseline, options.expectedType),
+          options.expectedCount,
+        );
+        if (ready.length > 0) newAssets = ready;
+        if (
+          !anyGenerating &&
+          (ready.length >= options.expectedCount ||
+            (ready.length > 0 && idlePolls >= (sawGenerating ? 2 : 4)) ||
+            (lastErrorToast && performance.now() - startedAt >= 15_000))
+        ) {
+          if (ready.length > 0) {
+            const settled = await observe(() =>
+              this.settleCompletedAssetsInternal(page, {
+                baseline,
+                expectedType: options.expectedType,
+                initialNew: ready,
+                resolveVideoMediaIds: false,
+                requireGlobalIdle: true,
+                signal,
+                maxSettleMs: Math.max(0, deadline - performance.now() - 50),
+              }),
+            );
+            newAssets = uniqueReadyAssets(settled.assets, options.expectedCount);
+          }
+          return { newAssets, timedOut: false, warning: lastErrorToast };
+        }
       }
-
-      const toast = await this.readRecentErrorToastInternal(page);
-      if (toast) {
-        lastErrorToast = toast;
-      }
-
-      const current = await this.readAssetsInternal(page, { resolveVideoMediaIds: false });
-      const anyGenerating = current.some((a) => a.isGenerating);
-      if (anyGenerating) {
-        sawGenerating = true;
-      }
-
-      const newCompleted = filterNewAssetsAgainstBaseline(current, baseline, options.expectedType, false);
-
-      const currentCountOfType = current.filter((a) => a.type === options.expectedType).length;
-      const enoughCount =
-        newCompleted.length >= options.expectedCount ||
-        (sawGenerating && !anyGenerating && newCompleted.length > 0) ||
-        (currentCountOfType >= baseline.countOfType + options.expectedCount && !anyGenerating);
-
-      if (enoughCount && !anyGenerating) {
-        const settled = await this.settleCompletedAssetsInternal(page, {
-          baseline,
-          expectedType: options.expectedType,
-          initialNew: newCompleted,
-          resolveVideoMediaIds: false,
-          requireGlobalIdle: true,
-        });
-        return { newAssets: settled.assets, warning: lastErrorToast };
-      }
-
-      if (lastErrorToast && !anyGenerating && Date.now() > deadline - (options.timeoutSeconds - 15) * 1000) {
-        return { newAssets: newCompleted, warning: lastErrorToast };
-      }
+    } catch (error) {
+      if (!signal.aborted) throw error;
     }
 
-    const current = await this.readAssetsInternal(page, { resolveVideoMediaIds: false });
-    const partial = filterNewAssetsAgainstBaseline(current, baseline, options.expectedType, true);
     return {
-      newAssets: partial,
-      warning:
-        lastErrorToast ||
-        `Timed out after ${options.timeoutSeconds}s waiting for all ${options.expectedCount} ${options.expectedType}(s) to complete. Generation may still be running in Google Flow.`,
+      newAssets,
+      timedOut: true,
+      warning: [
+        `Timed out after ${options.timeoutSeconds}s waiting for generation. Check the original job; do not automatically resubmit.`,
+        lastErrorToast,
+      ]
+        .filter(Boolean)
+        .join(" | "),
     };
   }
 
@@ -2596,6 +2676,7 @@ export class FlowClient {
       Math.round((batchOptions.pollIntervalSeconds ?? jobOptionsList[0].pollIntervalSeconds ?? 3) * 1000),
     );
     const jobsDir = this.browser.config.jobsDir;
+    const stop = new AbortController();
 
     interface JobRuntime {
       idx: number;
@@ -2605,285 +2686,353 @@ export class FlowClient {
       downloadQuality: DownloadQuality;
       startedAt: number;
       deadline: number;
+      timer?: ReturnType<typeof setTimeout>;
       sawGenerating: boolean;
       idlePollsWithNoGenerating: number;
       lastErrorToast?: string;
       lastProjectUrl?: string;
+      lastPause?: string;
+      readyAssets: FlowAsset[];
+      attributionMode?: JobResolutionResult["attributionMode"];
       result?: WatchJobResult;
     }
 
     const runtimes: JobRuntime[] = jobOptionsList.map((opts, idx) => {
       const timeoutSeconds = opts.timeoutSeconds ?? (opts.expectedType === "video" ? 600 : 360);
-      const startedAt = Date.now();
+      if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 0 || timeoutSeconds * 1000 > 2_147_483_647) {
+        throw new Error("Invalid generation timeout.");
+      }
+      if (!Number.isInteger(opts.expectedCount) || opts.expectedCount < 1) {
+        throw new Error("Invalid expected output count.");
+      }
+      const startedAt = performance.now();
       return {
         idx,
         options: opts,
         timeoutSeconds,
-        shouldDownload: Boolean(opts.autoDownload || opts.outputDir),
+        shouldDownload: Boolean(opts.autoDownload ?? opts.outputDir),
         downloadQuality: opts.downloadQuality ?? "original",
         startedAt,
         deadline: startedAt + timeoutSeconds * 1000,
         sawGenerating: false,
         idlePollsWithNoGenerating: 0,
         lastProjectUrl: opts.projectUrl,
+        readyAssets: uniqueReadyAssets(
+          (opts.knownAssets ?? []).filter((a) => a.type === opts.expectedType),
+          opts.expectedCount,
+        ),
       };
     });
 
-    const finalizeJob = (rt: JobRuntime, result: WatchJobResult) => {
+    const elapsed = (rt: JobRuntime) => Math.round((performance.now() - rt.startedAt) / 1000);
+    const deliver = (
+      rt: JobRuntime,
+      details: {
+        newAssets: FlowAsset[];
+        timedOut?: boolean;
+        warning?: string;
+        settleMs?: number;
+        downloadTotalMs?: number;
+        downloads?: CdpDownloadResult[];
+        skippedDuplicates?: SkippedDuplicateDownload[];
+        downloadErrors?: DownloadAssetError[];
+      },
+    ) => {
+      if (rt.result) return;
+      clearTimeout(rt.timer);
+      const { options: opts } = rt;
+      const { newAssets, downloads = [], skippedDuplicates = [], downloadErrors = [] } = details;
+      const generatedCount = newAssets.length;
+      const localAvailableCount = availableFileCount([...downloads, ...skippedDuplicates]);
+      const completed =
+        !details.timedOut &&
+        generatedCount >= opts.expectedCount &&
+        (!rt.shouldDownload || (localAvailableCount >= opts.expectedCount && downloadErrors.length === 0));
+      const status = details.timedOut ? "timeout" : completed ? "completed" : generatedCount > 0 ? "partial" : "error";
+      const warning =
+        [
+          details.warning,
+          !completed &&
+            `Expected ${opts.expectedCount}; observed ${generatedCount} generated${rt.shouldDownload ? `, ${localAvailableCount} usable local` : ""}. Inspect or re-watch the original job; do not resubmit it automatically.`,
+        ]
+          .filter(Boolean)
+          .join(" | ") || undefined;
+      const result: WatchJobResult = {
+        jobId: opts.jobId,
+        status,
+        completed,
+        timedOut: details.timedOut ?? false,
+        projectId: opts.projectId,
+        projectUrl: rt.lastProjectUrl || flowProjectBase(this.browser.config.flowUrl) + opts.projectId,
+        elapsedSeconds: elapsed(rt),
+        expectedCount: opts.expectedCount,
+        generatedCount,
+        localAvailableCount,
+        downloadRequested: rt.shouldDownload,
+        attributionMode: rt.attributionMode,
+        timings:
+          details.settleMs !== undefined || details.downloadTotalMs !== undefined
+            ? { settleMs: details.settleMs, downloadTotalMs: details.downloadTotalMs }
+            : undefined,
+        newAssets,
+        downloads,
+        downloadErrors,
+        skippedDuplicates: skippedDuplicates.length > 0 ? skippedDuplicates : undefined,
+        warning,
+      };
       rt.result = result;
       batchOptions.onJobDone?.(result, rt.idx);
     };
 
-    let poll = 0;
-
-    while (runtimes.some((rt) => !rt.result)) {
-      poll += 1;
-
-      await this.browser.withLock(async () => {
-        const page = await this.browser.getFlowPage({ autoLaunch: false, navigate: false });
-        const health = await this.browser.inspectHealth(page);
-        if (health.state === "needs_human_verification" || health.state === "needs_login") {
-          throw new Error(`[${health.state}] ${health.reason}`);
-        }
-        if (health.state === "loading") {
-          for (const rt of runtimes) {
-            if (rt.result) continue;
-            rt.options.onProgress?.({
-              poll,
-              elapsedSeconds: Math.round((Date.now() - rt.startedAt) / 1000),
-              readyCount: 0,
-              generatingCount: 0,
-              expectedCount: rt.options.expectedCount,
-              status: "page_loading",
-              jobId: rt.options.jobId,
+    const expire = (rt: JobRuntime) => {
+      if (rt.result) return;
+      // Do not navigate or start a new download after the generation deadline. Reuse only verified local files.
+      const skippedDuplicates: SkippedDuplicateDownload[] = [];
+      if (rt.shouldDownload) {
+        const { options: opts } = rt;
+        const ledger = this.readDownloadLedger(opts.projectId);
+        const targetDir = opts.outputDir || this.browser.config.downloadDir;
+        for (const asset of rt.readyAssets) {
+          const existing = this.findDownloadedLedgerMatch(ledger, asset, targetDir, rt.downloadQuality);
+          if (existing) {
+            skippedDuplicates.push({
+              asset,
+              filePath: existing.filePath,
+              filename: existing.filename,
+              bytes: existing.bytes,
+              reason: "already_downloaded",
             });
           }
-          return;
         }
-        if (health.state !== "ready") {
-          throw new Error(`[${health.state}] ${health.reason || "Google Flow is not ready."} (URL: ${health.url})`);
-        }
-
-        // Group active jobs by projectId so a single DOM read serves all jobs in the same project
-        const pendingByProject = new Map<string, JobRuntime[]>();
-        for (const rt of runtimes) {
-          if (rt.result) continue;
-          const list = pendingByProject.get(rt.options.projectId) || [];
-          list.push(rt);
-          pendingByProject.set(rt.options.projectId, list);
-        }
-
-        for (const [projectId, projectJobs] of pendingByProject.entries()) {
-          const refUrl = projectJobs.find((j) => j.lastProjectUrl)?.lastProjectUrl;
-          if (refUrl) assertSameFlowAccount(refUrl, page.url());
-          if (!isProjectRootUrl(page.url(), projectId)) {
-            await this.openProjectInternal(page, { projectId });
-            await this.switchProjectTabInternal(page, "all");
-          }
-          const currentUrl = page.url();
-          for (const rt of projectJobs) {
-            rt.lastProjectUrl = currentUrl;
-          }
-
-          const toast = await this.readRecentErrorToastInternal(page);
-          let current = await this.readAssetsInternal(page, { resolveVideoMediaIds: false });
-          let queueState = readProjectQueueState(jobsDir, projectId);
-          let queueDirty = false;
-
-          for (const rt of projectJobs) {
-            if (rt.result) continue;
-            const opts = rt.options;
-            if (toast) {
-              rt.lastErrorToast = toast;
-            }
-
-            const ofTypeGen = current.some((a) => a.type === opts.expectedType && a.isGenerating);
-            if (ofTypeGen) {
-              rt.sawGenerating = true;
-              rt.idlePollsWithNoGenerating = 0;
-            } else {
-              rt.idlePollsWithNoGenerating += 1;
-            }
-
-            const resolution = resolveJobAssetsFromQueue({
-              state: queueState,
-              jobId: opts.jobId,
-              waveId: opts.waveId,
-              slotOffset: opts.slotOffset,
-              waveBaseline: opts.waveBaseline,
-              trackedMediaIds: opts.trackedMediaIds,
-              currentAssets: current,
-              expectedType: opts.expectedType,
-              expectedCount: opts.expectedCount,
-              jobBaseline: opts.baseline,
-              sawGenerating: rt.sawGenerating,
-              idlePollsWithNoGenerating: rt.idlePollsWithNoGenerating,
-            });
-
-            const elapsedSeconds = Math.round((Date.now() - rt.startedAt) / 1000);
-            opts.onProgress?.({
-              poll,
-              elapsedSeconds,
-              readyCount: resolution.readyAssets.length,
-              generatingCount: resolution.generatingCount,
-              expectedCount: opts.expectedCount,
-              status: resolution.status,
-              jobId: opts.jobId,
-            });
-
-            const warningCombined = [rt.lastErrorToast, resolution.warning].filter(Boolean).join(" | ") || undefined;
-
-            if (resolution.status === "ready") {
-              const settled = await this.settleCompletedAssetsInternal(page, {
-                baseline: opts.baseline,
-                expectedType: opts.expectedType,
-                initialNew: resolution.readyAssets,
-                resolveVideoMediaIds: false,
-                requireGlobalIdle: resolution.attributionMode === "baseline_diff",
-              });
-
-              // Atomically claim assets in the project queue BEFORE downloading so concurrent watchers
-              // never double-claim them during download.
-              if (opts.jobId) {
-                queueState = markJobClaimedInProjectQueue(queueState, {
-                  jobId: opts.jobId,
-                  status: "completed",
-                  assets: settled.assets,
-                });
-                writeProjectQueueState(jobsDir, queueState);
-                queueDirty = false;
-              }
-
-              const dlRes =
-                rt.shouldDownload && settled.assets.length > 0
-                  ? await this.downloadNewAssetsInternal(page, settled.assets, {
-                      expectedType: opts.expectedType,
-                      downloadQuality: rt.downloadQuality,
-                      outputDir: opts.outputDir,
-                      projectId,
-                      dedupe: opts.dedupeDownloads ?? true,
-                      downloadRetries: opts.downloadRetries,
-                      downloadTimeoutSeconds: opts.downloadTimeoutSeconds,
-                    })
-                  : { downloads: [], downloadErrors: [], skippedDuplicates: [], downloadTotalMs: 0 };
-
-              finalizeJob(rt, {
-                jobId: opts.jobId,
-                completed: settled.assets.length > 0,
-                timedOut: false,
-                projectId,
-                projectUrl: page.url(),
-                elapsedSeconds: Math.round((Date.now() - rt.startedAt) / 1000),
-                attributionMode: resolution.attributionMode,
-                timings: {
-                  settleMs: settled.settleMs,
-                  downloadTotalMs: dlRes.downloadTotalMs,
-                },
-                newAssets: settled.assets,
-                downloads: dlRes.downloads,
-                skippedDuplicates: dlRes.skippedDuplicates.length > 0 ? dlRes.skippedDuplicates : undefined,
-                downloadErrors: dlRes.downloadErrors,
-                warning: warningCombined,
-              });
-
-              // Refresh DOM snapshot if more jobs remain in this project tick
-              if (projectJobs.some((other) => !other.result)) {
-                current = await this.readAssetsInternal(page, { resolveVideoMediaIds: false });
-              }
-              continue;
-            }
-
-            if (
-              resolution.status === "partial_failed" ||
-              (rt.lastErrorToast && resolution.allOfTypeGeneratingCount === 0 && Date.now() - rt.startedAt >= 15_000)
-            ) {
-              if (opts.jobId) {
-                queueState = markJobClaimedInProjectQueue(queueState, {
-                  jobId: opts.jobId,
-                  status: "error",
-                  assets: [],
-                });
-                queueDirty = true;
-              }
-              finalizeJob(rt, {
-                jobId: opts.jobId,
-                completed: false,
-                timedOut: false,
-                projectId,
-                projectUrl: page.url(),
-                elapsedSeconds: Math.round((Date.now() - rt.startedAt) / 1000),
-                attributionMode: resolution.attributionMode,
-                newAssets: [],
-                downloads: [],
-                downloadErrors: [],
-                warning:
-                  warningCombined ||
-                  "Generation tiles finished/disappeared with 0 new outputs (possibly rejected by policy or failed in Google Flow).",
-              });
-              continue;
-            }
-
-            if (Date.now() >= rt.deadline) {
-              const partialCompleted = resolution.readyAssets.filter((a) => !a.isGenerating);
-              if (opts.jobId) {
-                queueState = markJobClaimedInProjectQueue(queueState, {
-                  jobId: opts.jobId,
-                  status: "timeout",
-                  assets: partialCompleted,
-                });
-                writeProjectQueueState(jobsDir, queueState);
-                queueDirty = false;
-              }
-              const dlRes =
-                rt.shouldDownload && partialCompleted.length > 0
-                  ? await this.downloadNewAssetsInternal(page, partialCompleted, {
-                      expectedType: opts.expectedType,
-                      downloadQuality: rt.downloadQuality,
-                      outputDir: opts.outputDir,
-                      projectId,
-                      dedupe: opts.dedupeDownloads ?? true,
-                      downloadRetries: opts.downloadRetries,
-                      downloadTimeoutSeconds: opts.downloadTimeoutSeconds,
-                    })
-                  : { downloads: [], downloadErrors: [], skippedDuplicates: [], downloadTotalMs: 0 };
-
-              finalizeJob(rt, {
-                jobId: opts.jobId,
-                completed: false,
-                timedOut: true,
-                projectId,
-                projectUrl:
-                  page.url() || rt.lastProjectUrl || flowProjectBase(this.browser.config.flowUrl) + projectId,
-                elapsedSeconds: Math.round((Date.now() - rt.startedAt) / 1000),
-                attributionMode: resolution.attributionMode,
-                timings: {
-                  downloadTotalMs: dlRes.downloadTotalMs,
-                },
-                newAssets: partialCompleted,
-                downloads: dlRes.downloads,
-                skippedDuplicates: dlRes.skippedDuplicates.length > 0 ? dlRes.skippedDuplicates : undefined,
-                downloadErrors: dlRes.downloadErrors,
-                warning:
-                  warningCombined ||
-                  `Timed out after ${rt.timeoutSeconds}s waiting for all ${opts.expectedCount} ${opts.expectedType}(s) to complete. Generation may still be running in Google Flow.`,
-              });
-            }
-          }
-
-          if (queueDirty) {
-            writeProjectQueueState(jobsDir, queueState);
-          }
-        }
+      }
+      deliver(rt, {
+        newAssets: rt.readyAssets,
+        timedOut: true,
+        skippedDuplicates,
+        warning: [
+          `Timed out after ${rt.timeoutSeconds}s waiting for generation. Google Flow may still be running the original job.`,
+          rt.lastPause,
+          rt.lastErrorToast,
+        ]
+          .filter(Boolean)
+          .join(" | "),
       });
+      if (runtimes.every((item) => item.result)) stop.abort();
+    };
 
-      const remaining = runtimes.filter((rt) => !rt.result);
-      if (remaining.length === 0) break;
-      const minRemainingMs = Math.min(...remaining.map((rt) => Math.max(0, rt.deadline - Date.now())));
-      if (minRemainingMs <= 0) continue;
-      await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, minRemainingMs)));
+    let poll = 0;
+    const reportWait = (status: string, reason?: string) => {
+      for (const rt of runtimes) {
+        if (rt.result) continue;
+        rt.lastPause = reason;
+        rt.options.onProgress?.({
+          poll,
+          elapsedSeconds: elapsed(rt),
+          readyCount: rt.readyAssets.length,
+          generatingCount: 0,
+          expectedCount: rt.options.expectedCount,
+          status,
+          jobId: rt.options.jobId,
+        });
+      }
+    };
+
+    try {
+      for (const rt of runtimes) {
+        rt.timer = setTimeout(() => expire(rt), Math.max(0, Math.ceil(rt.deadline - performance.now())));
+      }
+      while (runtimes.some((rt) => !rt.result)) {
+        poll += 1;
+        try {
+          await abortable(
+            () =>
+              this.browser.withLock(
+                async () => {
+                  // Abort queued poll work even if a different local operation still holds the lock.
+                  const observe = <T>(work: () => Promise<T>) => abortable(work, stop.signal);
+                  const page = await observe(() =>
+                    this.browser.getFlowPage({ autoLaunch: false, navigate: false }),
+                  );
+                  const health = await observe(() => this.browser.inspectHealth(page, { signal: stop.signal }));
+                  if (health.state === "needs_human_verification" || health.state === "needs_login") {
+                    throw new Error(`[${health.state}] ${health.reason}`);
+                  }
+                  if (health.state === "loading") {
+                    reportWait("page_loading");
+                    return;
+                  }
+                  if (health.state !== "ready") {
+                    throw new Error(
+                      `[${health.state}] ${health.reason || "Google Flow is not ready."} (URL: ${health.url})`,
+                    );
+                  }
+
+                  // Use a single DOM snapshot for concurrent jobs in the same project.
+                  const pendingByProject = new Map<string, JobRuntime[]>();
+                  for (const rt of runtimes) {
+                    if (rt.result) continue;
+                    rt.lastPause = undefined;
+                    const list = pendingByProject.get(rt.options.projectId) || [];
+                    list.push(rt);
+                    pendingByProject.set(rt.options.projectId, list);
+                  }
+
+                  for (const [projectId, projectJobs] of pendingByProject.entries()) {
+                    if (projectJobs.every((rt) => rt.result)) continue;
+                    const refUrl = projectJobs.find((j) => j.lastProjectUrl)?.lastProjectUrl;
+                    if (refUrl) assertSameFlowAccount(refUrl, page.url());
+                    if (!isProjectRootUrl(page.url(), projectId)) {
+                      await observe(() => this.openProjectInternal(page, { projectId, signal: stop.signal }));
+                      if (projectJobs.every((rt) => rt.result)) continue;
+                      const projectHealth = await observe(() =>
+                        this.browser.inspectHealth(page, { signal: stop.signal }),
+                      );
+                      if (projectHealth.state === "loading") continue;
+                      if (projectHealth.state !== "ready") {
+                        throw new Error(
+                          `[${projectHealth.state}] ${projectHealth.reason || "Google Flow is not ready."}`,
+                        );
+                      }
+                      await observe(() => this.switchProjectTabInternal(page, "all", stop.signal));
+                    }
+                    for (const rt of projectJobs) rt.lastProjectUrl = page.url();
+                    const toast = await observe(() => this.readRecentErrorToastInternal(page));
+                    let current = await observe(() =>
+                      this.readAssetsInternal(page, { resolveVideoMediaIds: false }),
+                    );
+                    let queueState = readProjectQueueState(jobsDir, projectId);
+
+                    for (const rt of projectJobs) {
+                      if (rt.result) continue;
+                      const opts = rt.options;
+                      if (toast) rt.lastErrorToast = toast;
+                      const ofTypeGen = current.some((a) => a.type === opts.expectedType && a.isGenerating);
+                      if (ofTypeGen) {
+                        rt.sawGenerating = true;
+                        rt.idlePollsWithNoGenerating = 0;
+                      } else {
+                        rt.idlePollsWithNoGenerating += 1;
+                      }
+                      const resolution = resolveJobAssetsFromQueue({
+                        state: queueState,
+                        jobId: opts.jobId,
+                        waveId: opts.waveId,
+                        slotOffset: opts.slotOffset,
+                        waveBaseline: opts.waveBaseline,
+                        trackedMediaIds: opts.trackedMediaIds,
+                        currentAssets: current,
+                        expectedType: opts.expectedType,
+                        expectedCount: opts.expectedCount,
+                        jobBaseline: opts.baseline,
+                        sawGenerating: rt.sawGenerating,
+                        idlePollsWithNoGenerating: rt.idlePollsWithNoGenerating,
+                      });
+                      const ready = uniqueReadyAssets(resolution.readyAssets, opts.expectedCount);
+                      rt.attributionMode = resolution.attributionMode;
+                      if (ready.length > 0) rt.readyAssets = ready;
+                      opts.onProgress?.({
+                        poll,
+                        elapsedSeconds: elapsed(rt),
+                        readyCount: ready.length,
+                        generatingCount: resolution.generatingCount,
+                        expectedCount: opts.expectedCount,
+                        status: resolution.status,
+                        jobId: opts.jobId,
+                      });
+
+                      const noMoreExpected =
+                        resolution.status === "partial_failed" ||
+                        (rt.lastErrorToast && resolution.allOfTypeGeneratingCount === 0 && elapsed(rt) >= 15);
+                      if (resolution.status !== "ready" && !noMoreExpected) continue;
+                      if (performance.now() >= rt.deadline) {
+                        expire(rt);
+                        continue;
+                      }
+
+                      // "ready" is a terminal observation, not proof that the requested number exists.
+                      const settled =
+                        ready.length > 0
+                          ? await observe(() =>
+                              this.settleCompletedAssetsInternal(page, {
+                                baseline: opts.baseline,
+                                expectedType: opts.expectedType,
+                                initialNew: ready,
+                                resolveVideoMediaIds: false,
+                                requireGlobalIdle: resolution.attributionMode === "baseline_diff",
+                                signal: stop.signal,
+                                maxSettleMs: Math.max(0, rt.deadline - performance.now() - 50),
+                              }),
+                            )
+                          : { assets: ready, settleMs: 0 };
+                      if (rt.result) continue;
+                      const assets = uniqueReadyAssets(settled.assets, opts.expectedCount);
+                      rt.readyAssets = assets;
+                      if (performance.now() >= rt.deadline) {
+                        expire(rt);
+                        continue;
+                      }
+
+                      // Generation waiting ends here. Downloads keep their separate per-attempt timeout.
+                      clearTimeout(rt.timer);
+                      if (opts.jobId) {
+                        queueState = markJobClaimedInProjectQueue(queueState, {
+                          jobId: opts.jobId,
+                          status:
+                            assets.length >= opts.expectedCount
+                              ? "completed"
+                              : assets.length > 0
+                                ? "partial"
+                                : "error",
+                          assets,
+                        });
+                        writeProjectQueueState(jobsDir, queueState);
+                      }
+                      const download =
+                        rt.shouldDownload && assets.length > 0
+                          ? await this.downloadNewAssetsInternal(page, assets, {
+                              expectedType: opts.expectedType,
+                              downloadQuality: rt.downloadQuality,
+                              outputDir: opts.outputDir,
+                              projectId,
+                              dedupe: opts.dedupeDownloads ?? true,
+                              downloadRetries: opts.downloadRetries,
+                              downloadTimeoutSeconds: opts.downloadTimeoutSeconds,
+                            })
+                          : undefined;
+                      deliver(rt, {
+                        newAssets: assets,
+                        settleMs: settled.settleMs,
+                        ...download,
+                        warning: [rt.lastErrorToast, resolution.warning].filter(Boolean).join(" | ") || undefined,
+                      });
+
+                      if (projectJobs.some((other) => !other.result)) {
+                        current = await observe(() =>
+                          this.readAssetsInternal(page, { resolveVideoMediaIds: false }),
+                        );
+                      }
+                    }
+                  }
+                },
+                { signal: stop.signal },
+              ),
+            stop.signal,
+          );
+        } catch (error) {
+          if (!stop.signal.aborted || !runtimes.every((rt) => rt.result)) throw error;
+        }
+        if (runtimes.every((rt) => rt.result)) break;
+        try {
+          await delay(pollIntervalMs, undefined, { signal: stop.signal });
+        } catch (error) {
+          if (!stop.signal.aborted) throw error;
+        }
+      }
+      return runtimes.map((rt) => rt.result!);
+    } finally {
+      for (const rt of runtimes) clearTimeout(rt.timer);
+      stop.abort();
     }
-
-    return runtimes.map((rt) => rt.result!);
   }
 
   async generateImage(options: GenerateImageOptions): Promise<GenerationResult> {
@@ -2921,9 +3070,8 @@ export class FlowClient {
           const re = levelMap[options.thinkingLevel.toLowerCase()] || new RegExp(escapeRegExp(options.thinkingLevel), "i");
           await this.clickOverlayRadio(page, re, options.thinkingLevel);
         }
-        if (options.count) {
-          await this.clickOverlayRadio(page, new RegExp(`^x${options.count}$`, "i"), `x${options.count}`);
-        }
+        // Keep the recorded expectation aligned with a warm composer's output count.
+        await this.selectOutputCount(page, options.count);
 
         estimate = await this.readEstimatedCreditsInPopover(page);
       } finally {
@@ -3017,14 +3165,14 @@ export class FlowClient {
         };
       }
 
-      const { newAssets, warning } = await this.waitForNewOutputsInternal(page, beforeAssets, {
+      const { newAssets, warning, timedOut } = await this.waitForNewOutputsInternal(page, beforeAssets, {
         expectedType: "image",
         expectedCount: options.count ?? 1,
         timeoutSeconds,
       });
 
       const { downloads, downloadErrors } =
-        autoDownload && newAssets.length > 0
+        autoDownload && !timedOut && newAssets.length > 0
           ? await this.downloadNewAssetsInternal(page, newAssets, {
               expectedType: "image",
               downloadQuality,
@@ -3034,9 +3182,31 @@ export class FlowClient {
             })
           : { downloads: [], downloadErrors: [] };
 
+      const expectedCount = options.count ?? 1;
+      const generatedCount = newAssets.length;
+      const localAvailableCount = availableFileCount(downloads);
+      const completed =
+        !timedOut &&
+        generatedCount >= expectedCount &&
+        (!autoDownload || (localAvailableCount >= expectedCount && downloadErrors.length === 0));
+      const finalWarning =
+        [
+          warning,
+          !completed &&
+            `Expected ${expectedCount}; observed ${generatedCount} generated${autoDownload ? `, ${localAvailableCount} usable local` : ""}. Check the original generation; do not automatically resubmit.`,
+        ]
+          .filter(Boolean)
+          .join(" | ") || undefined;
+
       return {
         submitted: true,
         dryRun: false,
+        completed,
+        timedOut,
+        expectedCount,
+        generatedCount,
+        localAvailableCount,
+        downloadRequested: autoDownload,
         projectId,
         projectUrl: page.url(),
         estimatedCredits: estimate.credits,
@@ -3045,7 +3215,7 @@ export class FlowClient {
         newAssets,
         downloads,
         downloadErrors: downloadErrors.length > 0 ? downloadErrors : undefined,
-        warning,
+        warning: finalWarning,
       };
     });
   }
@@ -3086,9 +3256,8 @@ export class FlowClient {
         if (options.durationSeconds !== undefined) {
           await this.setVideoDurationSliderInPopover(page, options.durationSeconds);
         }
-        if (options.count) {
-          await this.clickOverlayRadio(page, new RegExp(`^x${options.count}$`, "i"), `x${options.count}`);
-        }
+        // Keep the recorded expectation aligned with a warm composer's output count.
+        await this.selectOutputCount(page, options.count);
 
         estimate = await this.readEstimatedCreditsInPopover(page);
       } finally {
@@ -3193,14 +3362,14 @@ export class FlowClient {
         };
       }
 
-      const { newAssets, warning } = await this.waitForNewOutputsInternal(page, beforeAssets, {
+      const { newAssets, warning, timedOut } = await this.waitForNewOutputsInternal(page, beforeAssets, {
         expectedType: "video",
         expectedCount: options.count ?? 1,
         timeoutSeconds,
       });
 
       const { downloads, downloadErrors } =
-        autoDownload && newAssets.length > 0
+        autoDownload && !timedOut && newAssets.length > 0
           ? await this.downloadNewAssetsInternal(page, newAssets, {
               expectedType: "video",
               downloadQuality,
@@ -3210,9 +3379,31 @@ export class FlowClient {
             })
           : { downloads: [], downloadErrors: [] };
 
+      const expectedCount = options.count ?? 1;
+      const generatedCount = newAssets.length;
+      const localAvailableCount = availableFileCount(downloads);
+      const completed =
+        !timedOut &&
+        generatedCount >= expectedCount &&
+        (!autoDownload || (localAvailableCount >= expectedCount && downloadErrors.length === 0));
+      const finalWarning =
+        [
+          warning,
+          !completed &&
+            `Expected ${expectedCount}; observed ${generatedCount} generated${autoDownload ? `, ${localAvailableCount} usable local` : ""}. Check the original generation; do not automatically resubmit.`,
+        ]
+          .filter(Boolean)
+          .join(" | ") || undefined;
+
       return {
         submitted: true,
         dryRun: false,
+        completed,
+        timedOut,
+        expectedCount,
+        generatedCount,
+        localAvailableCount,
+        downloadRequested: autoDownload,
         projectId,
         projectUrl: page.url(),
         estimatedCredits: estimate.credits,
@@ -3221,7 +3412,7 @@ export class FlowClient {
         newAssets,
         downloads,
         downloadErrors: downloadErrors.length > 0 ? downloadErrors : undefined,
-        warning,
+        warning: finalWarning,
       };
     });
   }
@@ -3533,7 +3724,7 @@ export class FlowClient {
           }
 
           // Always trigger the final download confirmation with real pointer input (isTrusted: true
-          // user activation) rather than synthetic el.click() so Chromium/Ego does not flag or
+          // user activation) rather than synthetic el.click() so Chromium does not flag or
           // throttle consecutive blob: downloads.
           const targetSubmenuBtn = submenuPanel.locator('button[role="menuitem"]').nth(picked.index);
           try {
@@ -3564,26 +3755,10 @@ export class FlowClient {
       const screenshotPath = await this.browser.captureScreenshot(options.outputPath, options.fullPage ?? false);
       return {
         screenshotPath,
-        url: await this.browser.getPageUrl(page),
+        url: this.browser.getPageUrl(page),
         title: await page.title().catch(() => ""),
       };
     });
-  }
-
-  async finish(options: { keepTabs?: boolean; spaceName?: string } = {}): Promise<EgoFinishResult> {
-    const activeSpaceName = this.browser.getRuntimeInfo().ego?.spaceName;
-    const requestedSpace = options.spaceName?.trim();
-    const targetingActive = !requestedSpace || requestedSpace === activeSpaceName;
-    return this.browser.withLock(
-      async () =>
-        this.browser.finishEgoSpace({
-          keepTabs: options.keepTabs ?? false,
-          spaceName: requestedSpace,
-          onlyIfAgentOwned: false,
-          closeBridge: targetingActive,
-        }),
-      { skipRescheduleIdle: targetingActive },
-    );
   }
 
   async inspectAvailableOptions(options: { projectId?: string } = {}): Promise<{

@@ -1,7 +1,7 @@
 {
   "name": "google-flow-mcp",
   "version": "0.1.0",
-  "description": "Local MCP server for automating Google Flow via Ego browser (native TaskSpace, preferred) or Chromium CDP fallback",
+  "description": "Local MCP server for automating Google Flow via an isolated Chrome/Edge Chromium CDP session",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
@@ -10,7 +10,6 @@
     "dev": "tsc --watch",
     "start": "node dist/index.js",
     "launch-browser": "node dist/scripts/launch-browser.js",
-    "launch-ego": "node dist/scripts/launch-browser.js",
     "launch-chrome": "node dist/scripts/launch-chrome.js",
     "inspect": "node dist/scripts/inspect-dom.js",
     "watch-job": "node dist/scripts/watch-job.js"

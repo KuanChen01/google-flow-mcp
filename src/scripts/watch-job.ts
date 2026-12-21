@@ -201,12 +201,6 @@ function exitWithJson(payload: unknown, exitCode: number): never {
 
 function mergeConfigWithJob(base: FlowConfig, job?: FlowJobSnapshot): FlowConfig {
   if (!job?.connection) return base;
-  const hasExplicitBackendEnv = Boolean(process.env.FLOW_BROWSER_BACKEND || process.env.FLOW_BACKEND);
-  const resolvedBackend = hasExplicitBackendEnv ? base.resolvedBackend : job.connection.backend || base.resolvedBackend;
-  const egoSpaceName = process.env.FLOW_EGO_SPACE || job.connection.egoSpaceName || base.egoSpaceName;
-  const egoProfile = process.env.FLOW_EGO_PROFILE || job.connection.egoProfile || base.egoProfile;
-  const egoServerName = process.env.FLOW_EGO_SERVER_NAME || job.connection.egoServerName || base.egoServerName;
-  const egoBrowserPath = process.env.FLOW_EGO_BROWSER_PATH || job.connection.egoBrowserPath || base.egoBrowserPath;
   const cdpHost = process.env.FLOW_CDP_HOST || job.connection.cdpHost || base.cdpHost;
   const cdpPort = process.env.FLOW_CDP_PORT ? base.cdpPort : job.connection.cdpPort || base.cdpPort;
   const downloadDir = process.env.FLOW_DOWNLOAD_DIR || job.connection.downloadDir || base.downloadDir;
@@ -216,11 +210,6 @@ function mergeConfigWithJob(base: FlowConfig, job?: FlowJobSnapshot): FlowConfig
 
   return {
     ...base,
-    resolvedBackend,
-    egoSpaceName,
-    egoProfile,
-    egoServerName,
-    egoBrowserPath,
     cdpHost,
     cdpPort,
     cdpUrl: `http://${cdpHost}:${cdpPort}`,
@@ -240,7 +229,11 @@ function persistJobSnapshot(jobFile: string | undefined, snapshot: FlowJobSnapsh
 }
 
 function applyResultToSnapshot(snapshot: FlowJobSnapshot, result: WatchJobResult): void {
-  snapshot.status = result.timedOut ? "timeout" : result.completed ? "completed" : "error";
+  snapshot.status = result.status;
+  snapshot.watchedExpectedCount = result.expectedCount;
+  snapshot.generatedCount = result.generatedCount;
+  snapshot.localAvailableCount = result.localAvailableCount;
+  snapshot.error = undefined;
   snapshot.completedAt = new Date().toISOString();
   snapshot.elapsedSeconds = result.elapsedSeconds;
   snapshot.attributionMode = result.attributionMode;
@@ -273,10 +266,10 @@ function logJobSummaryToStderr(result: WatchJobResult, quiet: boolean): void {
             return `${d.filename}${timingDetail}`;
           })
           .join("; ")
-      : `${result.newAssets.length} asset(s), 0 downloaded`;
+      : "0 fresh downloads";
   const errNote = result.downloadErrors.length > 0 ? `, errors=${result.downloadErrors.length}` : "";
   process.stderr.write(
-    `[watch-job] ${label}done (${mode}${settle}elapsed=${result.elapsedSeconds}s${errNote}): ${dlSummary}\n`,
+    `[watch-job] ${label}${result.status} (${mode}${settle}elapsed=${result.elapsedSeconds}s${errNote}): ${result.generatedCount}/${result.expectedCount} generated, ${result.localAvailableCount} usable local; ${dlSummary}\n`,
   );
 }
 
@@ -317,36 +310,10 @@ async function main() {
   const pollIntervalSeconds = args.intervalSeconds ?? 3;
   const firstJob = loadedEntries[0].job;
   const config = mergeConfigWithJob(baseConfig, firstJob);
-  const browserManager = new FlowBrowserManager(config, { enableIdleTimer: false });
+  const browserManager = new FlowBrowserManager(config);
   const flow = new FlowClient(browserManager);
-  const releaseWatcherLease = browserManager.acquireWatcherLease({
-    jobId: isMultiJob ? `batch-${loadedEntries.length}` : firstJob?.jobId,
-    projectId: args.projectId || firstJob?.projectId,
-  });
 
   const cleanupBrowserOnExit = async (): Promise<void> => {
-    releaseWatcherLease();
-    if (
-      config.resolvedBackend === "ego" &&
-      config.egoIdleReleaseMs > 0 &&
-      !browserManager.hasActiveWatcherLeases(true) &&
-      !browserManager.isCrossProcessLockHeldByOther()
-    ) {
-      await browserManager
-        .withLock(
-          async () => {
-            if (!browserManager.hasActiveWatcherLeases(true)) {
-              await browserManager.finishEgoSpace({
-                keepTabs: true,
-                onlyIfAgentOwned: true,
-                closeBridge: true,
-              });
-            }
-          },
-          { skipRescheduleIdle: true },
-        )
-        .catch(() => {});
-    }
     await browserManager.close().catch(() => {});
   };
 
@@ -396,6 +363,7 @@ async function main() {
         dedupeDownloads: args.dedupe ?? true,
         downloadRetries: args.downloadRetries,
         downloadTimeoutSeconds: args.downloadTimeoutSeconds,
+        knownAssets: job && projectId === job.projectId && expectedType === job.expectedType ? job.newAssets : undefined,
         onProgress: (info) => {
           if (args.quiet) return;
           const sig = `${info.status}:${info.readyCount}/${info.expectedCount}:gen=${info.generatingCount}`;
@@ -435,8 +403,7 @@ async function main() {
         ...result,
         downloadErrors: result.downloadErrors.length > 0 ? result.downloadErrors : undefined,
       };
-      const ok = result.completed && !result.timedOut && result.downloadErrors.length === 0;
-      exitWithJson(finalPayload, ok ? 0 : 1);
+      return exitWithJson(finalPayload, result.completed ? 0 : 1);
     }
 
     const jobPayloads = results.map((result, idx) => ({
@@ -445,18 +412,23 @@ async function main() {
       ...result,
       downloadErrors: result.downloadErrors.length > 0 ? result.downloadErrors : undefined,
     }));
-    const completedJobs = results.filter((r) => r.completed && !r.timedOut && r.downloadErrors.length === 0).length;
+    const completedJobs = results.filter((r) => r.completed).length;
     const timedOutJobs = results.filter((r) => r.timedOut).length;
+    const partialJobs = results.filter((r) => r.status === "partial").length;
     const failedJobs = results.length - completedJobs;
     const multiPayload = {
       completed: failedJobs === 0,
       timedOut: timedOutJobs > 0,
       totalJobs: results.length,
       completedJobs,
+      partialJobs,
       failedJobs,
+      expectedCount: results.reduce((sum, r) => sum + r.expectedCount, 0),
+      generatedCount: results.reduce((sum, r) => sum + r.generatedCount, 0),
+      localAvailableCount: results.reduce((sum, r) => sum + r.localAvailableCount, 0),
       jobs: jobPayloads,
     };
-    exitWithJson(multiPayload, failedJobs === 0 ? 0 : 1);
+    return exitWithJson(multiPayload, failedJobs === 0 ? 0 : 1);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     for (const entry of loadedEntries) {

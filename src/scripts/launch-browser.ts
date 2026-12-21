@@ -7,18 +7,10 @@ export async function runLaunchBrowser(): Promise<void> {
   const keepAlive = process.argv.includes("--keep-alive");
 
   console.log(`Launching/connecting via ${manager.getBrowserDisplayName()}...`);
-  console.log("  Backend:", config.resolvedBackend, `(requested: ${config.backend})`);
-  if (config.resolvedBackend === "ego") {
-    console.log("  ego-browser:", config.egoBrowserPath);
-    console.log("  Ego app:", config.egoAppPath || "(auto)");
-    console.log("  TaskSpace:", config.egoSpaceName);
-    console.log("  Profile:", config.egoProfile || "(Ego default)");
-  } else {
-    console.log("  Browser:", config.browserPath);
-    console.log("  Profile:", config.profileDir);
-    console.log("  CDP URL:", config.cdpUrl);
-    console.log("  Proxy:", config.proxyServer || "(none)");
-  }
+  console.log("  Browser:", config.browserPath);
+  console.log("  Profile:", config.profileDir);
+  console.log("  CDP URL:", config.cdpUrl);
+  console.log("  Proxy:", config.proxyServer || "(none)");
   console.log("  Flow URL:", config.flowUrl);
 
   const page = await manager.getFlowPage({ autoLaunch: true, navigate: true });

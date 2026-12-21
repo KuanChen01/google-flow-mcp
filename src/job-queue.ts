@@ -35,7 +35,7 @@ export interface ProjectQueueJobRecord {
   expectedCount: number;
   slotOffset: number;
   createdAt: string;
-  status: "active" | "completed" | "timeout" | "error";
+  status: "active" | "completed" | "partial" | "timeout" | "error";
   promptSnippet?: string;
   trackedMediaIds?: string[];
   claimedMediaIds: string[];
@@ -371,7 +371,7 @@ export function markJobClaimedInProjectQueue(
   state: ProjectQueueState,
   params: {
     jobId: string;
-    status: "active" | "completed" | "timeout" | "error";
+    status: "active" | "completed" | "partial" | "timeout" | "error";
     assets?: QueueAssetLike[];
     nowIso?: string;
   },
@@ -615,13 +615,8 @@ export function resolveJobAssetsFromQueue<T extends QueueAssetLike>(params: {
   const newCompleted = filterAssetsAboveBaseline(currentAssets, jobBaseline, expectedType, false).filter(
     (a) => !isAssetClaimedByOthers(a, claimedByOthers),
   );
-  const currentCountOfType = ofType.length;
-  const enoughCount =
-    newCompleted.length >= expectedCount ||
-    (sawGenerating && allOfTypeGeneratingCount === 0 && newCompleted.length > 0) ||
-    (currentCountOfType >= jobBaseline.countOfType + expectedCount && allOfTypeGeneratingCount === 0);
-
-  if (enoughCount && allOfTypeGeneratingCount === 0) {
+  const observedIdlePartial = newCompleted.length > 0 && idlePollsWithNoGenerating >= (sawGenerating ? 2 : 4);
+  if (allOfTypeGeneratingCount === 0 && (newCompleted.length >= expectedCount || observedIdlePartial)) {
     return {
       status: "ready",
       readyAssets: newCompleted,
@@ -642,7 +637,7 @@ export function resolveJobAssetsFromQueue<T extends QueueAssetLike>(params: {
   }
 
   return {
-    status: allOfTypeGeneratingCount > 0 ? "generating" : newCompleted.length > 0 ? "ready" : "waiting",
+    status: allOfTypeGeneratingCount > 0 ? "generating" : "waiting",
     readyAssets: newCompleted,
     generatingCount: allOfTypeGeneratingCount,
     allOfTypeGeneratingCount,
